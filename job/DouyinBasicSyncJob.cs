@@ -1260,8 +1260,10 @@ namespace dy.net.job
                     }
                     else
                     {
-                        // 处理图文视频逻辑
-                        if (config.DownImageVideo || config.DownMp3 || config.DownImage)
+                        // 处理图文图片集：定制版图文直接落 jpg 原图（不再合成 mp4），图片集本身即下载对象。
+                        // 旧版 DownImageVideo/DownImage/DownMp3 只控制额外产物（合成视频/原图/音频），
+                        // 不再作为图片集入库的总闸——否则三开关全关时图文会被整体跳过，只能靠磁盘对账补建。
+                        if (item.Images != null && item.Images.Count > 0)
                         {
                             var mergevideo = await ProcessImageSetAndMergeToVideo(cookie, item, config, itemFollowed, cate, exitVideo);
                             if (mergevideo != null)
@@ -1277,8 +1279,8 @@ namespace dy.net.job
                         }
                     }
                 }
-                var graphicIntentionallyDisabled = item.Images?.Count > 0 && !config.DownImageVideo && !config.DownImage && !config.DownMp3 && !config.DownDynamicVideo;
-                if (!graphicIntentionallyDisabled && !videos.Any(x => x.AwemeId == item.AwemeId))
+                // 图文图片集默认纳入同步；额外产物开关不阻断入库，处理失败照常记录并重试。
+                if (!videos.Any(x => x.AwemeId == item.AwemeId))
                 {
                     pageHadDownloadFailures = true;
                     Log.Information("[{UserName}][{Type}][{CategoryName}]视频未能完成处理，视频ID {AwemeId}，标题 {Title}，保留当前页等待重试",
