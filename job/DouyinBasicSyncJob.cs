@@ -1695,8 +1695,11 @@ namespace dy.net.job
                     .Where(img => !string.IsNullOrWhiteSpace(img.UrlList.FirstOrDefault()))
                     .ToList();
 
+                Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]进入图文处理，接口图片数={(item.Images?.Count ?? 0)}，可下载图片数={images?.Count ?? 0}");
+
                 if (images == null || !images.Any())
                 {
+                    Log.Warning($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]未提取到可用图片 URL（item.Images={(item.Images == null ? "null" : item.Images.Count.ToString())}），跳过入库");
                     return null;
                 }
 
@@ -1758,7 +1761,7 @@ namespace dy.net.job
 
                 if (!savedFiles.Any())
                 {
-                    Log.Error($"[{cookie.UserName}][{VideoType.GetDesc()}]-图文视频-[{DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId)}]无任何落盘文件!!!");
+                    Log.Error($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]无任何落盘文件（接口图片数={images.Count}），跳过入库");
                     return null;
                 }
 
@@ -1788,11 +1791,12 @@ namespace dy.net.job
                 videoEntity.IsMergeVideo = 0;
 
                 WorkFileInventory.Refresh(videoEntity);
+                Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]处理完成，落盘文件 {savedFiles.Count} 个，待入库");
                 return videoEntity;
             }
             catch (Exception ex)
             {
-                Log.Error(ex, $"[{cookie.UserName}][{VideoType.GetDesc()}]-图片视频同步-处理图片集时出错");
+                Log.Error(ex, $"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]处理图片集时出错");
                 return null;
             }
         }
@@ -1816,7 +1820,13 @@ namespace dy.net.job
             if (!videos.Any()) return 0;
             try
             {
-                if (!await douyinVideoService.BatchInsertOrUpdate(videos)) return 0;
+                Log.Information($"[{cookie.UserName}][{VideoType.GetDesc()}]批量入库开始，待入库 {videos.Count} 条：{string.Join(",", videos.Select(v => v.AwemeId))}");
+                if (!await douyinVideoService.BatchInsertOrUpdate(videos))
+                {
+                    Log.Error($"[{cookie.UserName}][{VideoType.GetDesc()}]批量入库返回失败，未写入：{string.Join(",", videos.Select(v => v.AwemeId))}");
+                    return 0;
+                }
+                Log.Information($"[{cookie.UserName}][{VideoType.GetDesc()}]批量入库成功，共 {videos.Count} 条");
                 foreach (var saved in videos)
                 {
                     if (!pendingReplacements.Remove(saved.AwemeId, out var previous)) continue;
