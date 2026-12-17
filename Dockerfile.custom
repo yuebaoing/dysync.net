@@ -7,6 +7,8 @@ COPY backend/dy.net.dll /app/dy.net.dll
 COPY backend/jzc.http.lib.dll /app/jzc.http.lib.dll
 
 # 前端 SPA 构建产物（/app/app/dist）
+# 先清空镜像层内旧 dist，避免上一版 hash 命名的孤儿 chunk 残留被浏览器缓存命中
+RUN rm -rf /app/app/dist
 COPY app/dist /app/app/dist
 
 # 图片 EXIF 拍摄时间回写所需的 exiftool；ffmpeg 用于纯视频无远端封面时抽帧补 poster

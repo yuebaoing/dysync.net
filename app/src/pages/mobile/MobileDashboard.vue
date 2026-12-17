@@ -428,6 +428,32 @@
             <p>视频加载失败</p>
             <button class="retry-btn" @click="loadVideo(currentVideo)">重试</button>
           </div>
+          <div v-else-if="currentIsImage" class="video-image-wrapper">
+            <img
+              class="video-image"
+              :src="imageSrc"
+              alt="图文作品"
+              referrerpolicy="no-referrer"
+              @touchstart.passive="onImgTouchStart"
+              @touchend="onImgTouchEnd"
+            />
+            <template v-if="currentImageCount > 1">
+              <button type="button" class="img-nav left" aria-label="上一张" @click.stop="stepImage(-1)">‹</button>
+              <button type="button" class="img-nav right" aria-label="下一张" @click.stop="stepImage(1)">›</button>
+              <span class="img-count">{{ imageIndex + 1 }} / {{ currentImageCount }}</span>
+              <div class="img-dots" role="tablist" aria-label="多图进度">
+                <button
+                  v-for="n in currentImageCount"
+                  :key="n"
+                  type="button"
+                  class="img-dot"
+                  :class="{ active: n - 1 === imageIndex }"
+                  :aria-label="`第 ${n} 张，共 ${currentImageCount} 张`"
+                  @click="imageIndex = n - 1"
+                ></button>
+              </div>
+            </template>
+          </div>
           <div v-else class="video-player-wrapper">
             <video ref="videoPlayerRef" class="video-player" controls autoplay playsinline :src="videoPlayUrl" @error="handleVideoError" @pause="onVideoPause" @play="onVideoPlay" width="100%" height="100%" preload="auto" @loadedmetadata="handleVideoLoadedMetadata">
               您的浏览器不支持HTML5视频播放
@@ -481,6 +507,8 @@ interface TopVideoItem {
   title: string;
   time: string;
   id: string;
+  isImagePost?: boolean;
+  imageCount?: number;
 }
 
 // ========== 关注列表新增类型定义 ==========
@@ -541,6 +569,37 @@ const videoLoading = ref<boolean>(false);
 const videoError = ref<boolean>(false);
 const videoPlayerRef = ref<HTMLVideoElement | null>(null);
 const isVideoPaused = ref<boolean>(false);
+
+// 图文图片集轮播状态
+const imageIndex = ref(0);
+const currentIsImage = computed(() => !!currentVideo.value?.isImagePost);
+const currentImageCount = computed(() => currentVideo.value?.imageCount ?? 0);
+const imageSrc = computed(() => {
+  if (!currentVideo.value?.id) return '';
+  return `${import.meta.env.VITE_API_URL}api/video/media/${encodeURIComponent(currentVideo.value.id)}/${imageIndex.value}`;
+});
+function stepImage(delta: number) {
+  const n = currentImageCount.value;
+  if (n <= 1) return;
+  imageIndex.value = (imageIndex.value + delta + n) % n;
+}
+
+let imgTouchStartX = 0;
+let imgTouchStartY = 0;
+function onImgTouchStart(e: TouchEvent) {
+  const t = e.touches[0];
+  imgTouchStartX = t.clientX;
+  imgTouchStartY = t.clientY;
+}
+function onImgTouchEnd(e: TouchEvent) {
+  if (!currentIsImage.value || currentImageCount.value <= 1) return;
+  const t = e.changedTouches[0];
+  const dx = t.clientX - imgTouchStartX;
+  const dy = t.clientY - imgTouchStartY;
+  // 横向位移需超过阈值且大于纵向位移，避免与弹窗纵向滚动冲突
+  if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy)) return;
+  stepImage(dx < 0 ? 1 : -1);
+}
 const normalizeLogType = (type?: string): string => {
   const value = String(type ?? '')
     .trim()
@@ -826,7 +885,14 @@ const fallbackCopyTextToClipboard = (text: string) => {
 const openVideoPlayer = (video: TopVideoItem) => {
   if (!video.id) return message.warn('视频ID不存在');
   currentVideo.value = video;
+  imageIndex.value = 0;
   showVideoPlayer.value = true;
+  // 图文图片集走图片轮播，不加载视频流
+  if (video.isImagePost) {
+    videoLoading.value = false;
+    videoError.value = false;
+    return;
+  }
   loadVideo(video).then(() => {
     videoPlayerRef.value?.play().catch((err) => console.log('自动播放被拦截：', err));
   });
@@ -851,6 +917,7 @@ const closeVideoPlayer = () => {
   videoLoading.value = false;
   videoError.value = false;
   isVideoPaused.value = false;
+  imageIndex.value = 0;
   videoPlayerRef.value?.pause();
 };
 const handleVideoError = () => {
@@ -2014,6 +2081,77 @@ html.dark-mode .enable-sync-label {
   border: none;
   outline: none;
   display: block;
+}
+.video-image-wrapper {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background-color: #000;
+}
+.video-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  display: block;
+  touch-action: pan-y;
+}
+.img-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: none;
+  background-color: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.img-nav.left { left: 10px; }
+.img-nav.right { right: 10px; }
+.img-count {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  color: #fff;
+  font-size: 13px;
+  background-color: rgba(0, 0, 0, 0.45);
+  padding: 3px 8px;
+  border-radius: 10px;
+  z-index: 5;
+}
+.img-dots {
+  position: absolute;
+  bottom: env(safe-area-inset-bottom);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 5px;
+  z-index: 5;
+}
+.img-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: none;
+  background-color: rgba(255, 255, 255, 0.4);
+  padding: 0;
+  cursor: pointer;
+}
+.img-dot.active {
+  background-color: #fff;
+  width: 16px;
+  border-radius: 3px;
 }
 .video-delete-btn {
   position: fixed;

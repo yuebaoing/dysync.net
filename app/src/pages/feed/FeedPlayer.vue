@@ -84,6 +84,23 @@ function stepImage(delta: number) {
   imageIndex.value = (imageIndex.value + delta + n) % n;
 }
 
+let imgTouchStartX = 0;
+let imgTouchStartY = 0;
+function onImgTouchStart(e: TouchEvent) {
+  const t = e.touches[0];
+  imgTouchStartX = t.clientX;
+  imgTouchStartY = t.clientY;
+}
+function onImgTouchEnd(e: TouchEvent) {
+  if (!currentIsImage.value || imageCount.value <= 1) return;
+  const t = e.changedTouches[0];
+  const dx = t.clientX - imgTouchStartX;
+  const dy = t.clientY - imgTouchStartY;
+  // 横向位移需超过阈值且大于纵向位移，避免与纵向切作品的手势冲突
+  if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy)) return;
+  stepImage(dx < 0 ? 1 : -1);
+}
+
 const progress = computed(() => (duration.value > 0 ? Math.min(currentTime.value / duration.value, 1) : 0));
 
 const playUrl = (item: FeedItem) => `/api/video/play/${encodeURIComponent(item.id)}`;
@@ -364,6 +381,8 @@ onBeforeUnmount(() => {
                 :src="mediaUrl(item, index === current ? imageIndex : 0)"
                 alt=""
                 referrerpolicy="no-referrer"
+                @touchstart.passive="onImgTouchStart"
+                @touchend="onImgTouchEnd"
               />
               <template v-if="index === current && imageCount > 1">
                 <button type="button" class="feed-img-nav left" aria-label="上一张" @click.stop="stepImage(-1)">‹</button>
@@ -555,6 +574,7 @@ onBeforeUnmount(() => {
 
 .feed-image {
   cursor: default;
+  touch-action: pan-y;
 }
 
 .feed-img-nav {

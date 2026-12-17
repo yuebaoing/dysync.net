@@ -880,7 +880,22 @@ namespace dy.net.service
 
         public async Task<List<DouyinVideoTopDto>> GetLastSyncTop(int top = 5)
         {
-            return await _dyCollectVideoRepository.GetTopsOrderBySyncTime(top);
+            var list = await _dyCollectVideoRepository.GetTopsOrderBySyncTime(top);
+            var result = new List<DouyinVideoTopDto>();
+            foreach (var v in list)
+            {
+                var isImage = IsImagePost(v);
+                var imageCount = isImage ? Math.Max(RealImageFiles(v).Count, 1) : 0;
+                result.Add(new DouyinVideoTopDto
+                {
+                    Id = v.Id,
+                    Title = v.VideoTitle,
+                    Time = v.SyncTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    IsImagePost = isImage,
+                    ImageCount = imageCount
+                });
+            }
+            return result;
         }
         /// <summary>
         /// 
