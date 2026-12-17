@@ -161,6 +161,14 @@ namespace dy.net.utils
             Create(DouyinFavoriteTemplate,
                 ("sec_user_id", secUserId), ("max_cursor", cursor), ("count", count));
 
+        /// <summary>创建作者主页（profile/other）请求参数（按加密 sec_uid 查询）。</summary>
+        public static Dictionary<string, string> CreateProfileParams(string secUserId) =>
+            Create(InitBaseParams(), ("sec_user_id", secUserId));
+
+        /// <summary>创建作者主页（profile/other）请求参数（按数字 user_id 查询，兜底链路）。</summary>
+        public static Dictionary<string, string> CreateProfileByUserIdParams(string userId) =>
+            Create(InitBaseParams(), ("user_id", userId));
+
         /// <summary>创建博主发布作品请求参数。</summary>
         public static Dictionary<string, string> CreatePostParams(
             string secUserId, string cursor, string count) =>

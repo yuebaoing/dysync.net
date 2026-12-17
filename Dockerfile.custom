@@ -1,0 +1,17 @@
+FROM ccr.ccs.tencentyun.com/jianzhichu/dysync:latest
+
+WORKDIR /app
+
+# 覆盖改造后的后端程序集（目录/命名/时间规则对齐 Python 工具）
+COPY backend/dy.net.dll /app/dy.net.dll
+COPY backend/jzc.http.lib.dll /app/jzc.http.lib.dll
+
+# 前端 SPA 构建产物（/app/app/dist）
+COPY app/dist /app/app/dist
+
+# 图片 EXIF 拍摄时间回写所需的 exiftool；ffmpeg 用于纯视频无远端封面时抽帧补 poster
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libimage-exiftool-perl ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+ENTRYPOINT ["dotnet", "dy.net.dll"]

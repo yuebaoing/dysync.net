@@ -111,6 +111,25 @@
           <a-badge :count="totalAuthors">
             <h2 class="section-title">视频作者</h2>
           </a-badge>
+          <div class="header-actions">
+            <a-button type="primary" size="small" :loading="syncingProfile" @click="handleSyncAllProfiles">
+              {{ syncingProfile ? `同步中 ${syncProgress.done}/${syncProgress.total}（${syncPct}%）` : '同步资料' }}
+            </a-button>
+            <div class="sync-progress" v-if="syncingProfile">
+              <div class="sync-progress-bar" :style="{ width: `${syncPct}%` }"></div>
+            </div>
+            <a-input-search
+              v-model:value="searchKeyword"
+              class="author-search"
+              placeholder="搜索作者昵称"
+              allow-clear
+              :loading="authorLoading"
+              @search="onSearch"
+            />
+            <a-button type="primary" size="small" :loading="reconciling" @click="handleReconcile">
+              同步磁盘
+            </a-button>
+          </div>
         </div>
 
         <div class="stats-content">
@@ -118,7 +137,8 @@
             <div class="author-card" v-for="author in authors" :key="`${author.uperId || ''}-${author.name}`">
               <div class="author-info-row">
                 <div class="author-avatar author-open-link" role="link" tabindex="0" @click.stop="openAuthorFeed(author)" @dblclick.stop @keydown.enter.stop="openAuthorFeed(author)">
-                  <img :src="author.icon" alt="作者头像" />
+                  <img v-if="avatarSrc(author)" :src="avatarSrc(author)" alt="作者头像" @error="onAvatarError(author)" />
+                  <span v-else class="author-avatar-fallback">{{ author.name.slice(0, 1) }}</span>
                 </div>
                 <div class="author-info">
                   <h3 class="author-name author-open-link" role="button" tabindex="0" title="双击删除该作者所有视频" @dblclick.stop="handleDeleteItem(author)" @keydown.enter.stop="handleDeleteItem(author)">{{ author.name }}</h3>
@@ -134,6 +154,7 @@
             <a-spin v-if="authorLoading" size="small" />
             <span v-else-if="authorHasMore">继续向下滚动加载更多作者</span>
             <span v-else-if="authors.length">已加载全部 {{ totalAuthors }} 位作者</span>
+            <span v-else-if="searchKeyword">未找到匹配「{{ searchKeyword }}」的作者</span>
             <span v-else>暂无作者数据</span>
           </div>
         </div>
@@ -149,7 +170,7 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, onMounted, onUnmounted, watch, nextTick } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue';
 import { useApiStore } from '@/store';
 import { useRouter } from 'vue-router';
 import { message, Modal } from 'ant-design-vue';
@@ -178,6 +199,11 @@ const totalVideos = ref<number>(0);
 const totalAuthors = ref<number>(0);
 const fileSizeTotal = ref<string>('0.00');
 const totalDiskSize = ref<string>('0.00');
+const reconciling = ref<boolean>(false);
+const syncingProfile = ref<boolean>(false);
+// 批量同步资料进度：已完成数 / 总数
+const syncProgress = ref<{ done: number; total: number }>({ done: 0, total: 0 });
+const syncPct = computed(() => (syncProgress.value.total > 0 ? Math.round((syncProgress.value.done / syncProgress.value.total) * 100) : 0));
 
 const favoriteCount = ref<number>(0);
 const collectCount = ref<number>(0);
@@ -201,6 +227,30 @@ const authorLoading = ref(false);
 const authorHasMore = ref(true);
 const authorLoadMoreRef = ref<HTMLDivElement | null>(null);
 let authorObserver: IntersectionObserver | null = null;
+
+const searchKeyword = ref('');
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+// 头像加载失败记录：key = uperId-name，标记站内端点已失败、需回退远程 icon
+const avatarErrors = ref<Record<string, boolean>>({});
+
+function avatarKey(a: Author): string {
+  return `${a.uperId || ''}-${a.name}`;
+}
+
+function avatarSrc(a: Author): string {
+  const primary = a.uperId
+    ? `/api/video/avatar/by-author/${encodeURIComponent(a.uperId)}`
+    : a.icon || '';
+  // 站内端点失败后，若有远程头像地址则回退远程；否则返回空触发首字占位
+  if (avatarErrors.value[avatarKey(a)] && a.icon && !a.icon.startsWith('/api/')) {
+    return a.icon;
+  }
+  return primary;
+}
+
+function onAvatarError(a: Author): void {
+  if (avatarSrc(a) !== a.icon) avatarErrors.value[avatarKey(a)] = true;
+}
 
 const chartRef = ref<HTMLDivElement | null>(null);
 let chartInstance: echarts.ECharts | null = null;
@@ -530,13 +580,14 @@ async function loadAuthors(reset = false) {
   const nextPage = reset ? 1 : authorPageIndex.value + 1;
   authorLoading.value = true;
   try {
-    const res = await useApiStore().VideoAuthorStatics(nextPage, AUTHOR_PAGE_SIZE);
+    const res = await useApiStore().VideoAuthorStatics(nextPage, AUTHOR_PAGE_SIZE, searchKeyword.value);
     if (res?.code !== 0 || !res?.data) {
       message.warning(res?.message || '获取视频作者失败');
       return;
     }
 
     const pageAuthors = (res.data.data ?? []) as Author[];
+    if (reset) avatarErrors.value = {};
     authors.value = reset ? pageAuthors : [...authors.value, ...pageAuthors];
     authorPageIndex.value = nextPage;
     totalAuthors.value = res.data.total ?? authors.value.length;
@@ -548,6 +599,15 @@ async function loadAuthors(reset = false) {
     authorLoading.value = false;
   }
 }
+
+function onSearch() {
+  loadAuthors(true);
+}
+
+watch(searchKeyword, () => {
+  if (searchTimer) clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadAuthors(true), 300);
+});
 
 function openAuthorFeed(author: Author) {
   const href = router.resolve({
@@ -593,6 +653,78 @@ const loadDashboardData = async () => {
   } catch (err) {
     console.error('加载仪表盘数据失败：', err);
     message.error('加载仪表盘数据异常，请刷新重试');
+  }
+};
+
+const handleReconcile = async () => {
+  reconciling.value = true;
+  try {
+    const res = await useApiStore().ReconcileVideoStatics();
+    if (res?.code !== 0) {
+      message.error(res?.message || '磁盘对账失败');
+      return;
+    }
+    const d = res.data ?? {};
+    message.success(
+      `对账完成：补建 ${d.addedGroups ?? 0} 条，清理 ${d.removedRecords ?? 0} 条，修正 ${d.repairedRecords ?? 0} 条，现存 ${d.totalRecords ?? 0} 条`
+    );
+    await Promise.all([loadDashboardData(), loadAuthors(true)]);
+  } catch (err: any) {
+    console.error('磁盘对账失败：', err);
+    message.error(err?.message || '磁盘对账失败');
+  } finally {
+    reconciling.value = false;
+  }
+};
+
+// 批量同步全部作者的最新资料与头像，逐个调用单作者接口并实时刷新进度，完成后重拉作者列表（顺带清空头像失败缓存）
+const handleSyncAllProfiles = async () => {
+  if (syncingProfile.value) return;
+  syncingProfile.value = true;
+  syncProgress.value = { done: 0, total: 0 };
+  let success = 0;
+  let failed = 0;
+  let all: Author[] = [];
+  try {
+    // 先拉取库内全量作者（不局限当前搜索关键字 / 已加载页）
+    const listRes = await useApiStore().VideoAuthorStatics(1, 1000, '');
+    if (listRes?.code === 0 && Array.isArray(listRes.data?.data)) {
+      all = listRes.data.data as Author[];
+    } else {
+      all = authors.value;
+    }
+    syncProgress.value.total = all.length;
+
+    for (const author of all) {
+      const authorId = author.uperId || '';
+      const authorName = author.name || '';
+      try {
+        const resp = await useApiStore().SyncAuthorProfile(authorId, authorName);
+        if (resp?.code === 0 && resp.data) {
+          success++;
+        } else {
+          failed++;
+          console.warn('同步资料失败：', authorName, resp?.message || resp?.msg);
+        }
+      } catch (e: any) {
+        failed++;
+        console.error('同步资料异常：', authorName, e);
+      } finally {
+        syncProgress.value.done++;
+      }
+    }
+
+    if (failed > 0) {
+      message.warning(`资料同步完成：成功 ${success}，失败 ${failed}（共 ${all.length}）`);
+    } else if (all.length > 0) {
+      message.success(`资料同步完成：共 ${all.length} 位作者，全部成功`);
+    }
+    await loadAuthors(true);
+  } catch (err: any) {
+    console.error('批量同步资料失败：', err);
+    message.error(err?.message || err?.msg || '批量同步资料失败');
+  } finally {
+    syncingProfile.value = false;
   }
 };
 
@@ -824,6 +956,43 @@ const handleDeleteItem = (item: Author) => {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 25px;
+  gap: 12px;
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.author-search {
+  width: 220px;
+  max-width: 40vw;
+}
+.sync-progress {
+  width: 120px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(114, 46, 209, 0.15);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.sync-progress-bar {
+  height: 100%;
+  border-radius: 2px;
+  background: #722ed1;
+  transition: width 0.25s ease;
+}
+.author-avatar-fallback {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #d9dee8;
+  color: #55606e;
+  font-size: 18px;
+  font-weight: 600;
 }
 .section-title {
   margin: 0;
@@ -1220,6 +1389,10 @@ html.dark-mode .fullscreen-btn:hover {
 
   .detailed-stats {
     padding: 14px !important;
+  }
+
+  .sync-progress {
+    display: none !important;
   }
 }
 

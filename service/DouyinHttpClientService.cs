@@ -445,6 +445,51 @@ namespace dy.net.service
             }
         }
 
+        /// <summary>
+        /// 在线获取作者资料。优先按加密 sec_uid 查询；sec_uid 缺失时用数字 user_id 兜底查询。
+        /// </summary>
+        /// <param name="secUserId">关注表/信息.txt 解析到的加密 sec_uid，可为空</param>
+        /// <param name="userId">本地记录的数字 uid（AuthorId），sec_uid 缺失时兜底使用</param>
+        /// <param name="cookie">登录 cookie</param>
+        public async Task<Author> GetAuthorProfileAsync(string secUserId, string userId, string cookie)
+        {
+            if (string.IsNullOrWhiteSpace(cookie)) return null;
+            var hasSec = !string.IsNullOrWhiteSpace(secUserId);
+            var hasUid = !string.IsNullOrWhiteSpace(userId);
+            if (!hasSec && !hasUid) return null;
+            try
+            {
+                var requestUrl = "/aweme/v1/web/user/profile/other";
+                var requestParameters = hasSec
+                    ? DouyinRequestParamManager.CreateProfileParams(secUserId)
+                    : DouyinRequestParamManager.CreateProfileByUserIdParams(userId);
+                var refererValue = hasSec
+                    ? "https://www.douyin.com/user/" + secUserId
+                    : "https://www.douyin.com/";
+                using var response = await GetHttpResponseMessage(HttpMethod.Get, requestUrl, requestParameters, refererValue, cookie);
+                if (response.IsSuccessStatusCode)
+                {
+                    using var stream = await response.Content.ReadAsStreamAsync();
+                    using var reader = new StreamReader(stream);
+                    using var jsonReader = new JsonTextReader(reader);
+                    var model = JsonSerializer.Create(_jsonSettings).Deserialize<AuthorProfileResponse>(jsonReader);
+                    if (model == null || model.StatusCode != 0 || model.User == null)
+                    {
+                        Log.Error($"GetAuthorProfileAsync fail: status_code={model?.StatusCode}");
+                        return null;
+                    }
+                    return model.User;
+                }
+                Log.Error($"GetAuthorProfileAsync fail: {response.StatusCode}");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"GetAuthorProfileAsync error: {ex.Message}", ex);
+                return null;
+            }
+        }
+
         public async Task<DouyinFollowInfoResponse> SyncMyFollows(string count, string offset, string secUserId, string cookie)
         {
             if (string.IsNullOrWhiteSpace(offset))

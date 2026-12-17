@@ -66,5 +66,42 @@ namespace dy.net.utils
                 return fullName;
             }
         }
+
+        /// <summary>
+        /// 清洗展示标题：去掉开头的「昵称段_账号/ID段_」前缀（可能残留纯账号段）与尾部多图序号，只保留作品标题。
+        /// 落盘文件名固定为「昵称_账号ID_标题」；历史记录作者名带空格/重复昵称，与文件名首段口径不一致，
+        /// 因此不依赖作者名精确匹配，按通用段结构剥离前两段，再兜底剥残留的作者 ID 段。
+        /// </summary>
+        public static string CleanDisplayTitle(string title, string author, string authorId)
+        {
+            if (string.IsNullOrWhiteSpace(title)) return title ?? string.Empty;
+            var t = title.Trim();
+
+            // 1) 优先按已知作者名精确剥离（兼容 @昵称_ID_标题 的规范口径）
+            var matched = false;
+            if (!string.IsNullOrWhiteSpace(author))
+            {
+                var exact = "^@?" + Regex.Escape(author.Trim()) + "_[^_]+_";
+                var next = Regex.Replace(t, exact, string.Empty);
+                if (next != t) { t = next; matched = true; }
+            }
+
+            // 2) 未命中（作者名口径不一致）时，按通用结构剥离开头两段：昵称段 + 账号/ID 段
+            if (!matched)
+            {
+                t = Regex.Replace(t, @"^@?[^_]+_[^_]+_", string.Empty);
+            }
+
+            // 3) 四段口径（作品ID_昵称_ID_标题）残留的作者 ID 段继续剥掉
+            if (!string.IsNullOrWhiteSpace(authorId))
+            {
+                t = Regex.Replace(t, "^" + Regex.Escape(authorId.Trim()) + "_", string.Empty);
+            }
+
+            // 尾部多图序号（_1 / _12），保留作品标题本身的结尾数字
+            t = Regex.Replace(t, @"_\d{1,2}$", string.Empty);
+
+            return t.Trim(' ', '_');
+        }
     }
 }

@@ -61,6 +61,8 @@ namespace dy.net.job
         private CategoryScanBudget categoryScanBudget;
         private bool customScanCompleted;
         private readonly Dictionary<string, DouyinVideo> pendingReplacements = new();
+        /// <summary>同一轮同步内按 sec_uid 缓存作者主页资料，避免每条作品重复请求主页接口。</summary>
+        private readonly Dictionary<string, Author> authorProfileCache = new();
 
         #endregion
 
@@ -155,6 +157,16 @@ namespace dy.net.job
                 if (current == null) continue;
                 await ProcessSyncUserCookie(current, douyinCommonService.GetConfig(), context.CancellationToken);
             }
+
+            // 本轮同步结束后，按磁盘实际文件对齐数据库与看板统计（补漏统、清已删）。
+            try
+            {
+                await douyinVideoService.ReconcileWithDiskAsync();
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "同步完成后磁盘对账失败");
+            }
         }
 
         #endregion
@@ -201,7 +213,81 @@ namespace dy.net.job
 
 
         /// <summary>
-        /// 创建视频保存文件夹
+        /// 列表接口作者节点常缺抖音号（unique_id/short_id），仅有内部 uid；按 sec_uid 调作者主页接口补全，
+        /// 使目录/命名账号段对齐 Python 规则（昵称@抖音号）。同一 sec_uid 一轮内只查一次。
+        /// </summary>
+        protected async Task EnsureAuthorAccountAsync(DouyinCookie cookie, Aweme item)
+        {
+            var author = item?.Author;
+            if (author == null) return;
+            if (!string.IsNullOrWhiteSpace(author.UniqueId) || !string.IsNullOrWhiteSpace(author.ShortId)) return;
+            var sec = author.SecUid;
+            if (string.IsNullOrWhiteSpace(sec) || cookie == null) return;
+
+            if (authorProfileCache.TryGetValue(sec, out var cached) && cached != null)
+            {
+                ApplyProfile(author, cached);
+                return;
+            }
+
+            var profile = await douyinHttpClientService.GetAuthorProfileAsync(sec, null, cookie.Cookies);
+            if (profile == null) return;
+            authorProfileCache[sec] = profile;
+            ApplyProfile(author, profile);
+        }
+
+        private static void ApplyProfile(Author author, Author profile)
+        {
+            if (!string.IsNullOrWhiteSpace(profile.Nickname)) author.Nickname = profile.Nickname;
+            if (!string.IsNullOrWhiteSpace(profile.UniqueId)) author.UniqueId = profile.UniqueId;
+            if (!string.IsNullOrWhiteSpace(profile.ShortId)) author.ShortId = profile.ShortId;
+            if (!string.IsNullOrWhiteSpace(profile.Signature)) author.Signature = profile.Signature;
+            if (!string.IsNullOrWhiteSpace(profile.IpLocation)) author.IpLocation = profile.IpLocation;
+            if (!string.IsNullOrWhiteSpace(profile.FollowingCount)) author.FollowingCount = profile.FollowingCount;
+            if (!string.IsNullOrWhiteSpace(profile.FollowerCount)) author.FollowerCount = profile.FollowerCount;
+            if (!string.IsNullOrWhiteSpace(profile.TotalFavorited)) author.TotalFavorited = profile.TotalFavorited;
+        }
+
+        /// <summary>
+        /// 解析「作者@账号/年份」目录（对齐 Python 规则）：同一作者按账号聚合，目录名保留新旧昵称链。
+        /// </summary>
+        private string AuthorYearDir(DouyinCookie cookie, Aweme item, AppConfig config)
+        {
+            var root = GetStorageBasePath(cookie, config);
+            var author = item.Author;
+            var authorDir = AuthorPathResolver.ResolveAuthorDir(root, author?.Nickname, author?.AccountKey);
+            var createDt = DateTimeUtil.Convert10BitTimestamp(item.CreateTime);
+            return AuthorPathResolver.ResolveYearDir(authorDir, createDt);
+        }
+
+        /// <summary>在作者目录写一次「信息.txt」，对齐 Python 的作者元信息归档。</summary>
+        private static void WriteAuthorInfo(string authorDir, Aweme item)
+        {
+            if (string.IsNullOrWhiteSpace(authorDir) || item.Author == null) return;
+            var a = item.Author;
+            var lines = new List<string>
+            {
+                $"昵称：{a.Nickname}",
+                $"抖音号：{a.AccountKey}",
+                $"IP：{a.IpLocation}",
+                $"简介：{a.Signature}",
+                $"关注：{a.FollowingCount}",
+                $"粉丝：{a.FollowerCount}",
+                $"获赞：{a.TotalFavorited}",
+            };
+            try { File.WriteAllText(Path.Combine(authorDir, "信息.txt"), string.Join("\n", lines)); }
+            catch { /* 元信息归档失败不影响落盘 */ }
+        }
+
+        /// <summary>把作品发布时间回写到已落盘文件（mtime + 图片 EXIF + 视频 mvhd）。</summary>
+        private static void ApplyMediaTime(Aweme item, IEnumerable<string> files)
+        {
+            if (item == null || files == null) return;
+            MediaTimeWriter.Apply(files, item.CreateTime);
+        }
+
+        /// <summary>
+        /// 创建视频保存文件夹（对齐 Python 规则：类型根/作者@账号/年份，不再按标题建子文件夹）
         /// </summary>
         /// <param name="cookie">用户Cookie</param>
         /// <param name="item">视频信息</param>
@@ -211,20 +297,11 @@ namespace dy.net.job
         /// <returns>创建的视频保存文件夹路径</returns>
         protected virtual string CreateSaveFolder(DouyinCookie cookie, Aweme item, AppConfig config, DouyinFollowed followed, DouyinCollectCate cate)
         {
-            var subFolder = DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId, true);
-            var folder = Path.Combine(GetStorageBasePath(cookie, config), subFolder);
-            if (!Directory.Exists(folder))
-            {
-                Directory.CreateDirectory(folder);
-            }
-            else
-            {
-                //说明文件夹存在，检查里面有没有文件，如果已经有视频文件了，说明视频标题相同，那么应该重新创建文件夹,+id
-
-                folder = Path.Combine(GetStorageBasePath(cookie, config), subFolder + "_" + item.AwemeId);
-            }
+            var folder = AuthorYearDir(cookie, item, config);
+            Directory.CreateDirectory(folder);
+            var authorDir = Path.GetDirectoryName(folder);
+            WriteAuthorInfo(authorDir, item);
             return folder;
-
         }
 
         protected string GetStorageBasePath(DouyinCookie cookie, AppConfig config)
@@ -428,77 +505,10 @@ namespace dy.net.job
         /// <returns>生成的视频文件名</returns>
         protected virtual string GetVideoFileName(DouyinCookie cookie, Aweme item, AppConfig config, DouyinCollectCate cate)
         {
-            if ((VideoType == VideoTypeEnum.dy_series || VideoType == VideoTypeEnum.dy_mix) && item.MixInfo?.Statis?.CurrentEpisode != null)
-            {
-                // 第一步：将 CurrentEpisode 转换为整数（兼容字符串/数字类型）
-                if (int.TryParse(item.MixInfo.Statis.CurrentEpisode.ToString(), out int episodeNum))
-                {
-                    // 第二步：格式化数字，确保 1-9 补 0，10+ 保持原样
-                    string episodeStr = episodeNum.ToString("D2");
-                    return $"S01E{episodeStr}.mp4";
-                }
-                // 容错：如果转换失败，使用原始值（避免程序报错）
-                return $"S01E{item.MixInfo.Statis.CurrentEpisode}.mp4";
-            }
-            else
-            {
-                string Format = "mp4";
-                string FileHash = "";
-                string Height = "";
-                string Width = "";
-
-                if (item.Video != null && item.Video.BitRate != null)
-                {
-                    var bitrate = item.Video.BitRate.FirstOrDefault();
-                    Format = bitrate.Format;
-                    FileHash = bitrate.PlayAddr.FileHash;
-                    Height = bitrate.PlayAddr.Height.ToString();
-                    Width = bitrate.PlayAddr.Width.ToString();
-                }
-                else
-                {
-                    //图片合成视频，参数要自己写。
-                    var image = item.Images?.FirstOrDefault();
-                    if (image != null)
-                    {
-                        FileHash = IdGener.GetGuid().ToLower().Replace("-", "");//使用随机值，避免重复
-                        Height = image.Height.ToString();
-                        Width = image.Width.ToString();
-                    }
-                }
-
-
-                string fileName;
-                //if (config?.UperUseViedoTitle ?? false)//优先
-                //{
-                //    var sampleName = DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId);
-                //    var (existingName, _) = douyinVideoService.GetUperLastViedoFileName(item.Author.Uid, sampleName);
-                //    fileName = string.IsNullOrWhiteSpace(existingName) ? $"{sampleName}.{Format}" : $"{existingName}.{Format}";
-                //}
-                //else
-                //{
-
-                if (!string.IsNullOrWhiteSpace(config.FullFollowedTitleTemplate))
-                {
-                    var fullName = VideoTitleGenerator.Generate(config.FullFollowedTitleTemplate, new VideoTitleDataTemplate
-                    {
-                        FileHash = FileHash,
-                        Id = item.AwemeId,
-                        ReleaseTime = DateTimeUtil.Convert10BitTimestamp(item.CreateTime),
-                        Resolution = $"{Width}×{Height}",
-                        VideoTitle = DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId),
-                        Author = item.Author.Nickname
-                    });
-
-                    fileName = $"{fullName}.{Format}";
-                }
-                else
-                {
-                    fileName = $"{item.AwemeId}.{Format}";
-                }
-                //}
-                return fileName;
-            }
+            // 对齐 Python 命名：作品ID_昵称_账号_标题.mp4（账号为唯一标识，昵称可变）
+            var author = item.Author;
+            var baseName = MediaNameBuilder.MediaBaseName(item.AwemeId, author?.Nickname, author?.AccountKey, item.Desc);
+            return $"{baseName}.mp4";
         }
         /// <summary>
         /// 获取作者头像保存的基础路径
@@ -1129,6 +1139,8 @@ namespace dy.net.job
                 {
                     itemFollowed ??= uper;
                 }
+                // 列表作者节点缺抖音号时，先按 sec_uid 调主页接口补全（目录/命名账号段对齐 Python 规则）
+                await EnsureAuthorAccountAsync(cookie, item);
                 // 处理单个视频
                 var video = await ProcessSingleVideo(cookie, item, config, itemFollowed, cate, exitVideo);
                 if (video != null)
@@ -1473,6 +1485,8 @@ namespace dy.net.job
             {
                 Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-视频[{DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId)}]下载完成.");
             }
+            // 回写作品发布时间到视频文件（mtime + mvhd）
+            if (File.Exists(savePath)) ApplyMediaTime(item, new[] { savePath });
             // 下载视频封面
             var coverSavePath = await DownVideoCover(item, savePath, cookie, cate, config);
             // 下载作者头像
@@ -1583,6 +1597,8 @@ namespace dy.net.job
                 await Task.Delay(_random.Next(2, 10) * 1000);
             }
 
+            // 回写发布时间到动态分片（mtime + mvhd）
+            ApplyMediaTime(item, dynamicSavePaths.Select(x => x.Path).Where(File.Exists).ToList());
 
             // 下载视频封面
             var coverSavePath = await DownVideoCover(item, savePath, cookie, cate, config);
@@ -1673,149 +1689,110 @@ namespace dy.net.job
         {
             try
             {
-                // 提取图片URL列表
-                List<DouyinMergeVideoDto> imageUrls = item.Images?
-                .Where(img => img.UrlList != null && img.UrlList.Any())
-                .Select(img => new DouyinMergeVideoDto { Path = img.UrlList.FirstOrDefault(), Height = img.Height, Width = img.Width })
-                .Where(img => !string.IsNullOrWhiteSpace(img.Path))
-                .ToList();
+                // 提取图片原图 URL 列表（对齐 Python 规则：图文落 jpg 原图，不再合成 mp4）
+                var images = item.Images?
+                    .Where(img => img.UrlList != null && img.UrlList.Any())
+                    .Where(img => !string.IsNullOrWhiteSpace(img.UrlList.FirstOrDefault()))
+                    .ToList();
 
-                // 如果没有图片，返回null
-                if (imageUrls == null || !imageUrls.Any())
+                if (images == null || !images.Any())
                 {
                     return null;
                 }
 
-                // 创建图片保存文件夹
-                var fileNamefolder = string.Empty;
-
-                fileNamefolder = CreateSaveFolder(cookie, item, config, followed, cate);
-
-                if (!Directory.Exists(fileNamefolder)) Directory.CreateDirectory(fileNamefolder);
-
-                var fileName = ResolveVideoFileNameCollision(fileNamefolder, GetVideoFileName(cookie, item, config, cate), item.AwemeId, existingVideo);
-                // 合成视频的保存路径
-                var savePath = Path.Combine(fileNamefolder, fileName);
-
-                // 如果文件已存在，返回null
-                if (File.Exists(savePath))
-                {
-                    FileInfo fileInfo = new FileInfo(savePath);
-                    if (fileInfo.Length > 0)
-                        return null;
-                }
-
-                // 获取音乐URL
-                var mp3Url = item.Music?.PlayUrl?.UrlList?.FirstOrDefault();
-                var firstImage = item.Images.FirstOrDefault();
-                int height = firstImage.Height;
-                int width = firstImage.Width;
-
-                // 准备合成视频的请求参数
-                var reqParams = new MediaMergeRequest
-                {
-                    ImageDurationPerSecond = 3, // 每张图片显示的时长（秒）
-                    OutputFormat = "mp4", // 输出视频格式
-                    VideoFps = 30, // 视频帧率
-                    AudioUrls = string.IsNullOrWhiteSpace(mp3Url) ? new List<string>() : new List<string> { mp3Url }, // 音频URL列表
-                    ImageUrls = imageUrls, // 图片URL列表
-                    VideoWidth = width > 0 ? width : 1080, // 视频宽度
-                    VideoHeight = height > 0 ? height : 1920, // 视频高度
-                };
-
-
-                // 执行图片合成视频操作
+                var folder = CreateSaveFolder(cookie, item, config, followed, cate);
+                var author = item.Author;
+                var baseName = MediaNameBuilder.MediaBaseName(item.AwemeId, author?.Nickname, author?.AccountKey, item.Desc);
                 var savedFiles = new List<string>();
-                var mergeResult = await douyinMergeVideoService.MergeToVideo(cookie.Cookies, AppContext.BaseDirectory, reqParams, savePath, fileNamefolder, config.DownImageVideo, config.DownImage, config.DownMp3, savedFiles);
-                if (!mergeResult)
-                {
-                    Log.Error($"[{cookie.UserName}][{VideoType.GetDesc()}]-图文视频-[{DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId)}]合成失败!!!");
-                    return null;
-                }
 
-                // 获取不带扩展名的完整路径
-                //string fullPathWithoutExtension = Path.Combine(Path.GetDirectoryName(savePath),Path.GetFileNameWithoutExtension(savePath) );
-                if (config.DownImageVideo)
+                for (int i = 0; i < images.Count; i++)
                 {
-                    // 检查合成后的视频文件是否有效
-                    if (!File.Exists(savePath) || new FileInfo(savePath).Length <= 0)
+                    var img = images[i];
+                    var suffix = images.Count > 1 ? $"_{MediaNameBuilder.IndexSuffix(i + 1)}" : "";
+
+                    // 静态原图：扩展名跟随文件头真实格式（WebP 不再伪装 jpg），避免 exiftool 解析失败
+                    var imageUrl = img.UrlList.FirstOrDefault();
+                    var existing = MediaFormatDetector.FindExistingImage(folder, baseName, suffix);
+                    if (existing != null)
                     {
-                        Log.Error($"[{cookie.UserName}][{VideoType.GetDesc()}]-图文视频-[{DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId)}]合成失败!!!");
-                        // 清理无效的文件和文件夹
-                        if (Directory.Exists(fileNamefolder))
+                        savedFiles.Add(existing);
+                    }
+                    else
+                    {
+                        var tmpPath = Path.Combine(folder, $"{baseName}{suffix}.tmp");
+                        var (imgOk, _) = await douyinHttpClientService.DownloadAsync(imageUrl, tmpPath, cookie.Cookies);
+                        if (!imgOk || !File.Exists(tmpPath) || new FileInfo(tmpPath).Length <= 0)
                         {
-                            if (File.Exists(savePath))
-                            {
-                                File.Delete(savePath);
-                            }
-
-                            string episodeNfo =
-                                Path.ChangeExtension(savePath, ".nfo");
-
-                            if (File.Exists(episodeNfo))
-                            {
-                                File.Delete(episodeNfo);
-                            }
-
-                            /*
-                             * fileNamefolder 对合集和短剧而言是共享目录，
-                             * 无论如何都不能递归删除。
-                             */
-                            if (Directory.Exists(fileNamefolder) &&
-                                !Directory
-                                    .EnumerateFileSystemEntries(fileNamefolder)
-                                    .Any())
-                            {
-                                Directory.Delete(
-                                    fileNamefolder,
-                                    recursive: false
-                                );
-                            }
-                            Log.Error($"[{cookie.UserName}][{VideoType.GetDesc()}]-图文视频-删除合成失败的视频文件和目录...");
+                            if (File.Exists(tmpPath)) try { File.Delete(tmpPath); } catch { }
+                            Log.Error($"[{cookie.UserName}][{VideoType.GetDesc()}]-图文-[{DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId)}]第{i + 1}张图片下载失败");
+                            continue;
                         }
-                        return null;
+                        var ext = MediaFormatDetector.DetectImageExt(tmpPath);
+                        var imagePath = Path.Combine(folder, $"{baseName}{suffix}.{ext}");
+                        if (File.Exists(imagePath)) File.Delete(imagePath);
+                        File.Move(tmpPath, imagePath);
+                        savedFiles.Add(imagePath);
+                    }
+
+                    // 对应 Live 动图（DynamicVideo），存在则一并下载为 mp4
+                    var liveUrl = img.DynamicVideo?.BitRate?
+                        .Select(b => b.PlayAddr?.UrlList?.FirstOrDefault(x => x.StartsWith("https://www.douyin.com/aweme/v1/play")))
+                        .FirstOrDefault(u => !string.IsNullOrWhiteSpace(u));
+                    if (!string.IsNullOrWhiteSpace(liveUrl))
+                    {
+                        var livePath = Path.Combine(folder, $"{baseName}{suffix}.mp4");
+                        if (!(File.Exists(livePath) && new FileInfo(livePath).Length > 0))
+                        {
+                            var (liveOk, _) = await douyinHttpClientService.DownloadAsync(liveUrl, livePath, cookie.Cookies);
+                            if (liveOk && File.Exists(livePath) && new FileInfo(livePath).Length > 0)
+                            {
+                                savedFiles.Add(livePath);
+                            }
+                        }
+                        else
+                        {
+                            savedFiles.Add(livePath);
+                        }
                     }
                 }
 
-                var coverUrl = cate is not null && cate.CateType != VideoTypeEnum.dy_custom_collect
-              ? (item.MixInfo?.CoverUrl?.UrlList?.FirstOrDefault() ?? imageUrls.FirstOrDefault()?.Path ?? item.Music?.CoverHd?.UrlList?.FirstOrDefault())
-              : imageUrls.FirstOrDefault()?.Path;
+                if (!savedFiles.Any())
+                {
+                    Log.Error($"[{cookie.UserName}][{VideoType.GetDesc()}]-图文视频-[{DouyinFileNameHelper.SanitizeLinuxFileName(item.Desc, item.AwemeId)}]无任何落盘文件!!!");
+                    return null;
+                }
 
-                // 下载作者头像
-                var avatarSavePath = await DownAuthorAvatar(cookie, item, config);
+                // 回写作品发布时间（mtime + 图片 EXIF + Live 视频 mvhd）
+                ApplyMediaTime(item, savedFiles);
 
-                // 为合成的视频创建一个“虚拟”的BitRate对象，以便复用CreateVideoEntity方法
+                var first = images.FirstOrDefault();
                 var virtualBitRate = new VideoBitRate
                 {
                     PlayAddr = new PlayAddr
                     {
-                        Width = reqParams.VideoWidth,
-                        Height = reqParams.VideoHeight,
-                        DataSize = string.IsNullOrWhiteSpace(savePath) || !File.Exists(savePath) ? 0 : new FileInfo(savePath).Length // 合成视频的文件大小
+                        Width = first?.Width ?? 0,
+                        Height = first?.Height ?? 0,
+                        DataSize = savedFiles.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0)
                     }
                 };
-                // 下载视频封面（使用第一张图片作为封面）
-                string coverSavePath = await DownVideoCover(coverUrl, savePath, cookie, config);
 
-                // 创建视频实体
                 var videoEntity = await CreateVideoEntity(config,
-                    cookie, item, virtualBitRate, string.IsNullOrWhiteSpace(savePath) ? coverSavePath : savePath, coverSavePath, avatarSavePath, null, cate);
+                    cookie, item, virtualBitRate, savedFiles.First(), string.Empty, string.Empty, null, cate);
 
-                // 特殊处理合成视频的字段
-                videoEntity.FileHash = string.Empty; // 合成视频没有原始文件哈希
-                videoEntity.VideoUrl = "/"; // 合成视频没有原始URL
+                // 纯图文实体字段
+                videoEntity.FileHash = string.Empty;
+                videoEntity.VideoUrl = "/";
                 videoEntity.ViedoType = VideoType;
-                videoEntity.OnlyImgOrOnlyMp3 = !config.DownImageVideo;
+                videoEntity.OnlyImgOrOnlyMp3 = true;
                 videoEntity.SavedFiles = JsonConvert.SerializeObject(savedFiles);
-                videoEntity.IsMergeVideo = 1;// 标记为图片合成视频
-
+                videoEntity.IsMergeVideo = 0;
 
                 WorkFileInventory.Refresh(videoEntity);
                 return videoEntity;
             }
             catch (Exception ex)
             {
-                Log.Error(ex, $"[{cookie.UserName}][{VideoType.GetDesc()}]-图片视频同步-处理图片集并合成视频时出错");
+                Log.Error(ex, $"[{cookie.UserName}][{VideoType.GetDesc()}]-图片视频同步-处理图片集时出错");
                 return null;
             }
         }
@@ -1875,7 +1852,8 @@ namespace dy.net.job
         /// <returns>一个表示异步操作的任务</returns>
         protected async Task<string> DownVideoCover(Aweme item, string savePath, DouyinCookie cookie, DouyinCollectCate cate, AppConfig config)
         {
-            if (config.CloseNfo) return string.Empty;
+            // 对齐 Python 规则：不再单独归档封面/头像，元信息以「信息.txt」为准。
+            return string.Empty;
             // 定义封面URL变量
             string coverUrl;
 
@@ -1911,28 +1889,34 @@ namespace dy.net.job
 
         protected async Task<string> DownAuthorAvatar(DouyinCookie cookie, Aweme item, AppConfig config)
         {
-            if (config.CloseNfo) return string.Empty;
             if (item.Author == null) return string.Empty;
+            var author = item.Author;
             // 优先获取高清头像
-            var avatarUrl = item.Author.AvatarLarger?.UrlList?.FirstOrDefault() ?? item.Author.AvatarThumb?.UrlList?.FirstOrDefault();
+            var avatarUrl = author.AvatarLarger?.UrlList?.FirstOrDefault() ?? author.AvatarThumb?.UrlList?.FirstOrDefault();
             if (string.IsNullOrWhiteSpace(avatarUrl)) return string.Empty;
 
-            // 拼接头像保存路径
-            var legacyPath = Path.Combine(GetAuthorAvatarBasePath(cookie), $"{item.Author.Uid}.jpg");
-            var root = new[] { cookie.SavePath, cookie.FavSavePath, cookie.UpSavePath, cookie.MixPath, cookie.SeriesPath }
-                .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x));
-            var avatarSavePath = UserPathGuard.ValidateFile(Path.Combine(root ?? GetAuthorAvatarBasePath(cookie), ".avatars", $"{item.Author.Uid}.jpg"), "共享头像", mustExist: false);
+            string root;
+            try { root = GetStorageBasePath(cookie, config); }
+            catch { return string.Empty; }
+            var authorDir = AuthorPathResolver.ResolveAuthorDir(root, author.Nickname, author.AccountKey);
+            if (string.IsNullOrWhiteSpace(authorDir)) return string.Empty;
+
+            // 头像与「信息.txt」同目录，固定文件名「头像.jpg」，供磁盘扫描与对账回填识别
+            var avatarSavePath = Path.Combine(authorDir, "头像.jpg");
             await AvatarDownloadLock.WaitAsync();
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(avatarSavePath));
+                Directory.CreateDirectory(authorDir);
                 if (!File.Exists(avatarSavePath) || new FileInfo(avatarSavePath).Length == 0)
                 {
                     if (File.Exists(avatarSavePath)) File.Delete(avatarSavePath);
-                    if (File.Exists(legacyPath) && new FileInfo(legacyPath).Length > 0)
-                        ActorArtwork.EnsureLocalImage(legacyPath, avatarSavePath);
-                    else
-                        await douyinHttpClientService.DownloadAsync(avatarUrl, avatarSavePath, cookie.Cookies);
+                    var (success, saved) = await douyinHttpClientService.DownloadAsync(avatarUrl, avatarSavePath, cookie.Cookies);
+                    if (!success || !File.Exists(saved) || new FileInfo(saved).Length == 0)
+                    {
+                        if (File.Exists(saved)) File.Delete(saved);
+                        return string.Empty;
+                    }
+                    return saved;
                 }
             }
             finally { AvatarDownloadLock.Release(); }
@@ -2017,7 +2001,8 @@ namespace dy.net.job
         /// <returns>一个表示异步操作的任务</returns>
         private async Task<string> DownVideoCover(string coverUrl, string savePath, DouyinCookie cookie, AppConfig config)
         {
-            if (config.CloseNfo) return string.Empty;
+            // 对齐 Python 规则：不再单独归档封面/头像，元信息以「信息.txt」为准。
+            return string.Empty;
             if (string.IsNullOrWhiteSpace(coverUrl)) return string.Empty;
             if (string.IsNullOrWhiteSpace(savePath)) return string.Empty;
 
@@ -2066,7 +2051,7 @@ namespace dy.net.job
                 Author = item.Author?.Nickname,
                 AuthorId = item.Author?.Uid,
                 AuthorAvatar = avatorPath,
-                AuthorAvatarUrl = item.Author.AvatarLarger?.UrlList?.FirstOrDefault() ?? item.Author.AvatarThumb?.UrlList?.FirstOrDefault(),
+                AuthorAvatarUrl = item.Author?.AvatarLarger?.UrlList?.FirstOrDefault() ?? item.Author?.AvatarThumb?.UrlList?.FirstOrDefault(),
                 CreateTime = DateTimeUtil.Convert10BitTimestamp(item.CreateTime),
                 VideoTitle = string.IsNullOrWhiteSpace(item.Desc) ? $"{item.Author?.Nickname}-{item.CreateTime}" : item.Desc,
                 //VideoTitleSimplify = VideoType == VideoTypeEnum.dy_follows? GetVideoSimplifyTitle(item):string.Empty,
@@ -2078,7 +2063,7 @@ namespace dy.net.job
                 Tag2 = tag2,
                 Tag3 = tag3,
                 VideoUrl = bitRate.PlayAddr.UrlList?.FirstOrDefault(),
-                VideoCoverUrl = item.Video.Cover.UrlList?.FirstOrDefault(),
+                VideoCoverUrl = item.Video?.Cover?.UrlList?.FirstOrDefault(),
                 VideoSavePath = savePath,
                 VideoCoverSavePath = coverSavePath,
                 SyncTime = DateTime.Now,

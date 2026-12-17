@@ -205,8 +205,13 @@ namespace dy.net.repository
             var firstType = types?[0] ?? default;
             var secondType = types != null && types.Length > 1 ? types[1] : firstType;
             return Db.Queryable<DouyinVideo>()
-                // 只下载了图片或音频的记录没有视频文件，播放不了
-                .Where(x => x.VideoSavePath != null && x.VideoSavePath.EndsWith(".mp4"))
+                // 视频用 mp4，图文用首图（jpg/jpeg/png/webp）；纯音频或无文件的记录不进信息流
+                .Where(x => x.VideoSavePath != null && (
+                    x.VideoSavePath.EndsWith(".mp4")
+                    || x.VideoSavePath.EndsWith(".jpg")
+                    || x.VideoSavePath.EndsWith(".jpeg")
+                    || x.VideoSavePath.EndsWith(".png")
+                    || x.VideoSavePath.EndsWith(".webp")))
                 .WhereIF(types != null, x => x.ViedoType == firstType || x.ViedoType == secondType)
                 .WhereIF(!string.IsNullOrWhiteSpace(dto.CookieId), x => x.CookieId == dto.CookieId)
                 .WhereIF(!string.IsNullOrWhiteSpace(dto.AuthorId), x => x.AuthorId == dto.AuthorId)

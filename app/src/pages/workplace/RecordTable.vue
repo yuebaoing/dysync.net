@@ -122,16 +122,46 @@
         </span>
       </template>
       <div class="video-container">
-        <div v-if="isVideoLoading" class="loading-overlay">
-          <a-spin size="large" tip="视频加载中..." />
-          <p class="loading-tip">请稍候，正在为您准备视频...</p>
-        </div>
-        <div v-else-if="hasError" class="error-container">
-          <a-alert type="error" showIcon :message="errorMessage" description="建议尝试：1. 检查网络连接 2. 刷新页面重试 3. 联系管理员" />
-        </div>
-        <video ref="videoRef" class="video-element" controls preload="metadata" :autoplay="autoPlay" :muted="autoMuted" @error="handleVideoError" @loadeddata="() => isVideoLoading = false" @waiting="() => isVideoLoading = true" @canplay="() => isVideoLoading = false" :style="{ opacity: isVideoLoading || hasError ? 0 : 1, transition: 'opacity 0.3s ease' }">
-          您的浏览器不支持 HTML5 视频播放，请升级浏览器。
-        </video>
+        <!-- 图文图片集：多图轮播，不走视频流 -->
+        <template v-if="currentIsImage">
+          <img
+            v-if="imageSrc"
+            class="video-element image-element"
+            :src="imageSrc"
+            alt="图文图片"
+            referrerpolicy="no-referrer"
+            @error="handleImageError"
+          />
+          <template v-if="imageCount > 1">
+            <button type="button" class="image-nav left" aria-label="上一张" @click="stepImage(-1)">‹</button>
+            <button type="button" class="image-nav right" aria-label="下一张" @click="stepImage(1)">›</button>
+            <span class="image-count">{{ imageIndex + 1 }} / {{ imageCount }}</span>
+            <div class="image-dots" role="tablist" aria-label="多图进度">
+              <button
+                v-for="n in imageCount"
+                :key="n"
+                type="button"
+                class="image-dot"
+                :class="{ active: n - 1 === imageIndex }"
+                :aria-label="`第 ${n} 张，共 ${imageCount} 张`"
+                @click.stop="imageIndex = n - 1"
+              ></button>
+            </div>
+          </template>
+        </template>
+        <!-- 视频：保持原有播放器 -->
+        <template v-else>
+          <div v-if="isVideoLoading" class="loading-overlay">
+            <a-spin size="large" tip="视频加载中..." />
+            <p class="loading-tip">请稍候，正在为您准备视频...</p>
+          </div>
+          <div v-else-if="hasError" class="error-container">
+            <a-alert type="error" showIcon :message="errorMessage" description="建议尝试：1. 检查网络连接 2. 刷新页面重试 3. 联系管理员" />
+          </div>
+          <video ref="videoRef" class="video-element" controls preload="metadata" :autoplay="autoPlay" :muted="autoMuted" @error="handleVideoError" @loadeddata="() => isVideoLoading = false" @waiting="() => isVideoLoading = true" @canplay="() => isVideoLoading = false" :style="{ opacity: isVideoLoading || hasError ? 0 : 1, transition: 'opacity 0.3s ease' }">
+            您的浏览器不支持 HTML5 视频播放，请升级浏览器。
+          </video>
+        </template>
       </div>
       <div v-if="currentVideoInfo" class="video-info-bar">
         <div class="info-container">
@@ -249,6 +279,8 @@ interface DataItem {
   videoSavePath: string;
   createTimeStr?: string; // 发布时间
   isMergeVideo?: boolean;
+  isImagePost?: boolean; // 是否图文图片集（后端按磁盘存活文件判定）
+  imageCount?: number; // 图文图片数量；视频为 0
 }
 
 // 📌 新增：排序参数类型定义
@@ -503,6 +535,27 @@ const autoMuted = ref(true);
 const videoId = ref('');
 const playingTitle = ref('');
 let videoProgressListener: ((e: Event) => void) | null = null; // 进度监听器
+
+// 图文图片集轮播状态
+const imageIndex = ref(0);
+const imageCount = ref(0);
+const currentIsImage = computed(() => !!currentVideoInfo.value?.isImagePost && imageCount.value > 0);
+const imageSrc = computed(() => {
+  if (!currentVideoInfo.value?.id) return '';
+  return `${import.meta.env.VITE_API_URL}api/video/media/${encodeURIComponent(currentVideoInfo.value.id)}/${imageIndex.value}`;
+});
+
+function stepImage(delta: number) {
+  const n = imageCount.value;
+  if (n <= 1) return;
+  imageIndex.value = (imageIndex.value + delta + n) % n;
+}
+
+function handleImageError() {
+  hasError.value = true;
+  errorMessage.value = `图片加载失败（作品ID：${videoId.value}）`;
+  isVideoLoading.value = false;
+}
 
 /** 格式化存储路径（过长时中间省略） */
 const formatFilePath = (filePath?: string) => {
@@ -772,8 +825,12 @@ const handleVideoClick = (record: DataItem) => {
   console.log(currentVideoInfo);
   videoId.value = record.id;
   playingTitle.value = formatModalTitle(record.videoTitle);
+  // 图文图片集：初始化轮播位置与数量；视频记录数量为 0
+  imageCount.value = Number(record.imageCount ?? 0);
+  imageIndex.value = 0;
   // 重置错误状态
   hasError.value = false;
+  isVideoLoading.value = false;
   // 显示弹窗（触发watch加载视频）
   isModalOpen.value = true;
 };
@@ -887,13 +944,15 @@ watch(
   isModalOpen,
   (isOpen) => {
     if (isOpen) {
-      // 弹窗打开时，延迟加载视频（给DOM渲染时间）
+      // 图文图片集走图片轮播端点，不加载视频流；视频记录延迟加载（给DOM渲染时间）
       nextTick(() => {
-        loadVideo();
+        if (!currentIsImage.value) loadVideo();
       });
     } else {
-      // 弹窗关闭时，立即暂停视频
+      // 弹窗关闭时，立即暂停视频并清理图文轮播状态
       pauseVideo();
+      imageIndex.value = 0;
+      imageCount.value = 0;
     }
   },
   { immediate: false }
@@ -1202,6 +1261,67 @@ onMounted(() => {
   transition: opacity 0.2s ease-in-out; /* 缩短过渡时间 */
   will-change: opacity; /* 告诉浏览器提前优化渲染 */
 }
+
+/* 图文图片集轮播 */
+.image-element {
+  background-color: #fff;
+  object-fit: contain;
+  cursor: default;
+}
+.image-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  color: #fff;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.32);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+.image-nav.left { left: 16px; }
+.image-nav.right { right: 16px; }
+.image-nav:hover { background: rgba(0, 0, 0, 0.5); }
+.image-count {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 3;
+  padding: 3px 10px;
+  color: #fff;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.4);
+  font-size: 12px;
+}
+.image-dots {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: flex;
+  gap: 6px;
+  width: min(60%, 420px);
+}
+.image-dot {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.image-dot.active { background: #fff; }
 /* 新增：查询区域样式优化 */
 .query-container {
   margin: 16px 0;

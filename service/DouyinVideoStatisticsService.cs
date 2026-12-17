@@ -68,6 +68,7 @@ namespace dy.net.service
                     AuthorId = x.AuthorId,
                     Name = x.Author,
                     Icon = SqlFunc.AggregateMax(x.AuthorAvatarUrl),
+                    LocalAvatar = SqlFunc.AggregateMax(x.AuthorAvatar),
                     VideoCount = SqlFunc.AggregateCount(x.Id)
                 })
                 .ToListAsync();
@@ -109,13 +110,22 @@ namespace dy.net.service
                 .GroupBy(x => GetAuthorKey(x.AuthorId, x.Name))
                 .Select(x =>
                 {
-                    var latest = x.Last();
+                    var authorId = x.Select(y => y.AuthorId).LastOrDefault(y => !string.IsNullOrWhiteSpace(y));
+                    var cdUrl = x.Select(y => y.Icon).LastOrDefault(y => !string.IsNullOrWhiteSpace(y));
+                    var localAvatar = x.Select(y => y.LocalAvatar).LastOrDefault(y => !string.IsNullOrWhiteSpace(y));
+                    var icon = cdUrl;
+                    // 无 CDN 头像时回退到本地作者目录头像，走站内头像端点
+                    if (string.IsNullOrWhiteSpace(icon) && !string.IsNullOrWhiteSpace(localAvatar)
+                        && !string.IsNullOrWhiteSpace(authorId))
+                    {
+                        icon = $"/api/video/avatar/by-author/{authorId}";
+                    }
                     return new DouyinVideoAuthorStatistic
                     {
                         AuthorKey = x.Key,
-                        AuthorId = x.Select(y => y.AuthorId).LastOrDefault(y => !string.IsNullOrWhiteSpace(y)),
+                        AuthorId = authorId,
                         Name = x.Select(y => y.Name).LastOrDefault(y => !string.IsNullOrWhiteSpace(y)),
-                        Icon = x.Select(y => y.Icon).LastOrDefault(y => !string.IsNullOrWhiteSpace(y)),
+                        Icon = icon,
                         VideoCount = x.Sum(y => y.VideoCount)
                     };
                 })
@@ -490,6 +500,7 @@ namespace dy.net.service
             public string AuthorId { get; set; }
             public string Name { get; set; }
             public string Icon { get; set; }
+            public string LocalAvatar { get; set; }
             public long VideoCount { get; set; }
         }
 

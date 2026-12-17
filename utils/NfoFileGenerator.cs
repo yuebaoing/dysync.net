@@ -22,7 +22,8 @@ namespace dy.net.utils
         /// <returns>一个表示异步操作的任务</returns>
         public static void GenerateVideoNfoFile(bool closeNfo,DouyinVideo video, string tvShowTitle = "")
         {
-            if (closeNfo) return;
+            // 对齐 Python 规则：不再生成 nfo 刮削文件，作者元信息以「信息.txt」归档。
+            return;
 
             try
             {

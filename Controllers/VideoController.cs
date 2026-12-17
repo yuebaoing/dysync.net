@@ -73,33 +73,58 @@ namespace dy.net.Controllers
             return ApiResult.Success(await douyinVideoService.GetAuthorVideoTagsAsync(authorId, authorName));
         }
 
-        /// <summary>获取海报墙横幅显示的作者资料。</summary>
+        /// <summary>获取海报墙横幅显示的作者资料（磁盘「信息.txt」优先，关注表兜底）。</summary>
         [HttpGet("author-profile")]
         public async Task<IActionResult> GetAuthorProfileAsync(
             [FromQuery] string authorId,
             [FromQuery] string authorName)
         {
-            var profile = await douyinFollowService.GetAuthorProfileAsync(authorId, authorName);
-            if (profile == null)
-            {
-                return ApiResult.Success(new
-                {
-                    name = authorName,
-                    icon = string.Empty,
-                    signature = string.Empty,
-                    enterprise = string.Empty,
-                    douyinNo = string.Empty
-                });
-            }
+            var follow = await douyinFollowService.GetAuthorProfileAsync(authorId, authorName);
+            var disk = await douyinVideoService.GetAuthorProfileDiskAsync(authorId, authorName);
+
+            // 头像优先站内 by-author 端点（本地落盘图，规避 CDN 防盗链），兜底关注表远程地址
+            var sampleAuthorId = !string.IsNullOrWhiteSpace(authorId)
+                ? (await douyinVideoService.GetByAuthorId(authorId))?.FirstOrDefault()?.AuthorId
+                : null;
+            var icon = !string.IsNullOrWhiteSpace(sampleAuthorId)
+                ? $"/api/video/avatar/by-author/{sampleAuthorId}"
+                : follow?.UperAvatar ?? string.Empty;
+
+            string Pick(string diskVal, string followVal) =>
+                !string.IsNullOrWhiteSpace(diskVal) ? diskVal : followVal;
 
             return ApiResult.Success(new
             {
-                name = profile.UperName,
-                icon = profile.UperAvatar,
-                signature = profile.Signature,
-                enterprise = profile.Enterprise,
-                douyinNo = profile.DouyinNo
+                name = Pick(disk.Name, follow?.UperName) ?? authorName ?? string.Empty,
+                icon,
+                signature = Pick(disk.Signature, follow?.Signature) ?? string.Empty,
+                enterprise = follow?.Enterprise ?? string.Empty,
+                douyinNo = Pick(disk.DouyinNo, follow?.DouyinNo) ?? string.Empty,
+                follow = disk.Follow,
+                fans = disk.Fans,
+                likes = disk.Likes,
+                ipLocation = disk.IpLocation ?? string.Empty,
+                homeUrl = disk.HomeUrl ?? string.Empty
             });
+        }
+
+        /// <summary>在线同步单个博主最新资料（关注/粉丝/获赞/简介/IP/抖音号）并回写「信息.txt」。</summary>
+        [HttpPost("author-profile/sync")]
+        public async Task<IActionResult> SyncAuthorProfileAsync(
+            [FromQuery] string authorId,
+            [FromQuery] string authorName)
+        {
+            var (profile, error) = await douyinVideoService.SyncAuthorProfileAsync(authorId, authorName);
+            if (!string.IsNullOrWhiteSpace(error)) return ApiResult.Fail(error);
+            return ApiResult.Success(profile);
+        }
+
+        /// <summary>批量同步全部博主最新资料与头像（逐个隔离异常，返回成功/失败计数与明细）。</summary>
+        [HttpPost("author-profile/sync-all")]
+        public async Task<IActionResult> SyncAllAuthorProfilesAsync()
+        {
+            var result = await douyinVideoService.SyncAllAuthorProfilesAsync();
+            return ApiResult.Success(result);
         }
 
         /// <summary>
@@ -158,7 +183,76 @@ namespace dy.net.Controllers
             if (video == null)
                 return NotFound();
 
-            return LocalImageOrRedirect(FindLocalCover(video), video.VideoCoverUrl);
+            var local = FindLocalCover(video);
+            if (local == null && !IsRemoteCoverUrl(video.VideoCoverUrl))
+            {
+                // 本地无封面且远端封面也为空：纯视频用 ffmpeg 从 mp4 抽帧补一张 poster 兜底。
+                local = EnsurePoster(video);
+            }
+            return LocalImageOrRedirect(local, video.VideoCoverUrl);
+        }
+
+        /// <summary>远端封面地址是否为可用的 http(s) 绝对地址。</summary>
+        private static bool IsRemoteCoverUrl(string remoteUrl)
+        {
+            return Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri)
+                && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+        }
+
+        /// <summary>
+        /// 对本地存在的纯视频 mp4 抽首帧生成 &lt;stem&gt;-poster.jpg，作为无远端封面时的兜底封面。
+        /// 已有 poster 直接返回；ffmpeg 不可用或抽帧失败返回 null。
+        /// </summary>
+        private string EnsurePoster(DouyinVideo video)
+        {
+            var mp4 = video.VideoSavePath;
+            if (string.IsNullOrWhiteSpace(mp4) || !System.IO.File.Exists(mp4))
+                return null;
+
+            var ext = Path.GetExtension(mp4).ToLowerInvariant();
+            if (ext != ".mp4")
+                return null;
+
+            try
+            {
+                var directory = Path.GetDirectoryName(mp4);
+                if (string.IsNullOrEmpty(directory))
+                    return null;
+
+                var poster = Path.Combine(directory, Path.GetFileNameWithoutExtension(mp4) + "-poster.jpg");
+                if (IsExistingImage(poster))
+                    return poster;
+
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "ffmpeg",
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add("-y");
+                psi.ArgumentList.Add("-ss");
+                psi.ArgumentList.Add("00:00:01");
+                psi.ArgumentList.Add("-i");
+                psi.ArgumentList.Add(mp4);
+                psi.ArgumentList.Add("-frames:v");
+                psi.ArgumentList.Add("1");
+                psi.ArgumentList.Add("-q:v");
+                psi.ArgumentList.Add("3");
+                psi.ArgumentList.Add(poster);
+
+                using (var process = System.Diagnostics.Process.Start(psi))
+                {
+                    process.WaitForExit(15000);
+                }
+
+                return IsExistingImage(poster) ? poster : null;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         /// <summary>
@@ -172,9 +266,53 @@ namespace dy.net.Controllers
             if (video == null)
                 return NotFound();
 
+            var local = await douyinVideoService.EnsureAuthorAvatarAsync(video);
             return LocalImageOrRedirect(
-                IsExistingImage(video.AuthorAvatar) ? video.AuthorAvatar : null,
+                IsExistingImage(local) ? local : null,
                 video.AuthorAvatarUrl);
+        }
+
+        /// <summary>
+        /// 作者头像（按作者 ID 取该作者任一条记录）：优先本地头像文件，没有时跳转到抖音头像地址。
+        /// </summary>
+        [AllowAnonymous]
+        [HttpGet("avatar/by-author/{authorId}")]
+        public async Task<IActionResult> GetAvatarByAuthor(string authorId)
+        {
+            if (string.IsNullOrWhiteSpace(authorId)) return NotFound();
+            var list = await douyinVideoService.GetByAuthorId(authorId);
+            var video = list?.FirstOrDefault();
+            if (video == null) return NotFound();
+
+            var local = await douyinVideoService.EnsureAuthorAvatarAsync(video);
+            return LocalImageOrRedirect(
+                IsExistingImage(local) ? local : null,
+                video.AuthorAvatarUrl);
+        }
+
+        /// <summary>
+        /// 图文作品的某一张图片：按记录 id + 序号取本地存活图片，供信息流轮播。
+        /// </summary>
+        [AllowAnonymous]
+        [HttpGet("media/{vid}/{index}")]
+        public async Task<IActionResult> GetMedia(string vid, int index)
+        {
+            var files = await douyinVideoService.GetImageFilesAsync(vid);
+            if (files.Count == 0) return NotFound();
+            if (index < 0 || index >= files.Count) index = 0;
+
+            var path = files[index];
+            if (!IsExistingImage(path)) return NotFound();
+            try
+            {
+                var safePath = UserPathGuard.ValidateFile(path, "媒体文件路径");
+                Response.Headers["Cache-Control"] = "private, max-age=86400";
+                return PhysicalFile(safePath, GetImageContentType(safePath));
+            }
+            catch (UserPathException)
+            {
+                return NotFound();
+            }
         }
 
         private IActionResult LocalImageOrRedirect(string localPath, string remoteUrl)
@@ -211,6 +349,10 @@ namespace dy.net.Controllers
             if (IsExistingImage(video.VideoCoverSavePath))
                 return video.VideoCoverSavePath;
 
+            // 图文作品：VideoSavePath 存的就是第一张图片，直接作为封面
+            if (IsExistingImage(video.VideoSavePath))
+                return video.VideoSavePath;
+
             if (string.IsNullOrWhiteSpace(video.VideoSavePath))
                 return null;
 
@@ -233,20 +375,36 @@ namespace dy.net.Controllers
         {
             if (string.IsNullOrWhiteSpace(path))
                 return false;
-
-            var extension = Path.GetExtension(path).ToLowerInvariant();
-            if (extension != ".jpg" && extension != ".jpeg" && extension != ".png" && extension != ".webp")
+            if (!System.IO.File.Exists(path))
                 return false;
 
-            return System.IO.File.Exists(path);
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            if (extension == ".jpg" || extension == ".jpeg" || extension == ".png" || extension == ".webp")
+                return true;
+
+            // 无扩展名的旧残留文件：按文件头魔数兜底识别为图片
+            return string.IsNullOrEmpty(extension) && MediaFormatDetector.DetectImageMagic(path) != null;
         }
 
         private static string GetImageContentType(string path)
         {
-            return Path.GetExtension(path).ToLowerInvariant() switch
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            if (!string.IsNullOrEmpty(extension))
             {
-                ".png" => "image/png",
-                ".webp" => "image/webp",
+                return extension switch
+                {
+                    ".png" => "image/png",
+                    ".webp" => "image/webp",
+                    ".gif" => "image/gif",
+                    _ => "image/jpeg"
+                };
+            }
+            // 无扩展名旧残留：按文件头魔数判定内容类型
+            return MediaFormatDetector.DetectImageMagic(path) switch
+            {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
                 _ => "image/jpeg"
             };
         }
@@ -262,14 +420,23 @@ namespace dy.net.Controllers
             return ApiResult.Success(await douyinVideoService.GetStatics());
         }
 
+        /// <summary>磁盘与数据库双向对账：补漏统、清已删，并重算看板统计。</summary>
+        [HttpPost("statics/reconcile")]
+        public async Task<IActionResult> ReconcileWithDisk()
+        {
+            var result = await douyinVideoService.ReconcileWithDiskAsync();
+            return ApiResult.Success(result);
+        }
+
         /// <summary>分页查询视频作者统计，按视频数量倒序。</summary>
         [HttpGet("statics/authors")]
         public async Task<IActionResult> GetAuthorStaticsAsync(
             [FromQuery] int pageIndex = 1,
-            [FromQuery] int pageSize = 30)
+            [FromQuery] int pageSize = 30,
+            [FromQuery] string keyword = null)
         {
             var (list, totalCount) = await douyinVideoService.GetAuthorStaticsPagedAsync(
-                pageIndex, pageSize);
+                pageIndex, pageSize, keyword);
             return ApiResult.Success(new
             {
                 data = list,
@@ -329,11 +496,19 @@ namespace dy.net.Controllers
                 return ApiResult.Fail("视频信息不能为空");
             }
 
-            // 1. 校验并获取完整物理路径
+            // 1. 校验并获取完整物理路径；主路径若被排成 poster 封面，则从清单兜底找主视频
+            string resolvedPath = douyinVideoService.ResolvePlayablePath(video);
+
+            // 纯图文图片集没有可播放视频：不要把图片当视频流返回，前端图文走图片轮播端点
+            if (string.IsNullOrWhiteSpace(resolvedPath) || !System.IO.File.Exists(resolvedPath))
+                return ApiResult.Fail("该作品为图文图片集，无视频文件");
+            if (IsExistingImage(resolvedPath))
+                return ApiResult.Fail("该作品为图文图片集，请以图片方式查看");
+
             string videoFullPath;
             try
             {
-                videoFullPath = UserPathGuard.ValidateFile(video.VideoSavePath, "视频保存路径");
+                videoFullPath = UserPathGuard.ValidateFile(resolvedPath, "视频保存路径");
             }
             catch (UserPathException ex)
             {
@@ -500,6 +675,9 @@ namespace dy.net.Controllers
             return extension switch
             {
                 ".mp4" => "video/mp4",
+                ".mov" => "video/quicktime",
+                ".webm" => "video/webm",
+                ".m4v" => "video/x-m4v",
                 _ => "application/octet-stream"  // 默认二进制流
             };
         }

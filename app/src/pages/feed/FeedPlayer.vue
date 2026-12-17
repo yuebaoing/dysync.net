@@ -12,6 +12,7 @@ export interface FeedItem {
   createTime?: string;
   resolution?: string;
   isImagePost?: boolean;
+  imageCount?: number;
 }
 
 const props = defineProps<{
@@ -71,6 +72,18 @@ let wheelLockedUntil = 0;
 let previousBodyOverflow = '';
 
 const currentItem = computed(() => props.items[current.value]);
+const currentIsImage = computed(() => !!currentItem.value?.isImagePost);
+const imageCount = computed(() => currentItem.value?.imageCount ?? 0);
+const imageIndex = ref(0);
+watch(currentItem, () => { imageIndex.value = 0; });
+
+const mediaUrl = (item: FeedItem, i: number) => `/api/video/media/${encodeURIComponent(item.id)}/${i}`;
+function stepImage(delta: number) {
+  const n = imageCount.value;
+  if (n <= 1) return;
+  imageIndex.value = (imageIndex.value + delta + n) % n;
+}
+
 const progress = computed(() => (duration.value > 0 ? Math.min(currentTime.value / duration.value, 1) : 0));
 
 const playUrl = (item: FeedItem) => `/api/video/play/${encodeURIComponent(item.id)}`;
@@ -345,25 +358,40 @@ onBeforeUnmount(() => {
         <section v-for="(item, index) in props.items" :key="item.id" class="feed-slide">
           <template v-if="isNear(index)">
             <img class="feed-backdrop" :src="coverUrl(item)" alt="" referrerpolicy="no-referrer" @error="hideImage" />
-            <video
-              v-if="!failed[item.id]"
-              :ref="(el) => setVideoRef(item.id, el)"
-              class="feed-video"
-              :src="playUrl(item)"
-              :preload="index === current ? 'auto' : 'metadata'"
-              playsinline
-              webkit-playsinline
-              @click="togglePlay"
-              @timeupdate="onTimeUpdate(item, $event)"
-              @loadedmetadata="onMetadata(item, $event)"
-              @durationchange="onMetadata(item, $event)"
-              @ended="onEnded(item)"
-              @error="failed[item.id] = true"
-            />
-            <div v-else class="feed-error">
-              <strong>这条视频播放不了</strong>
-              <span>请检查文件路径、应用读取权限或视频格式，也可在「同步记录」中尝试播放。</span>
-            </div>
+            <template v-if="item.isImagePost">
+              <img
+                class="feed-video feed-image"
+                :src="mediaUrl(item, index === current ? imageIndex : 0)"
+                alt=""
+                referrerpolicy="no-referrer"
+              />
+              <template v-if="index === current && imageCount > 1">
+                <button type="button" class="feed-img-nav left" aria-label="上一张" @click.stop="stepImage(-1)">‹</button>
+                <button type="button" class="feed-img-nav right" aria-label="下一张" @click.stop="stepImage(1)">›</button>
+                <span class="feed-img-count">{{ imageIndex + 1 }} / {{ imageCount }}</span>
+              </template>
+            </template>
+            <template v-else>
+              <video
+                v-if="!failed[item.id]"
+                :ref="(el) => setVideoRef(item.id, el)"
+                class="feed-video"
+                :src="playUrl(item)"
+                :preload="index === current ? 'auto' : 'metadata'"
+                playsinline
+                webkit-playsinline
+                @click="togglePlay"
+                @timeupdate="onTimeUpdate(item, $event)"
+                @loadedmetadata="onMetadata(item, $event)"
+                @durationchange="onMetadata(item, $event)"
+                @ended="onEnded(item)"
+                @error="failed[item.id] = true"
+              />
+              <div v-else class="feed-error">
+                <strong>这条视频播放不了</strong>
+                <span>请检查文件路径、应用读取权限或视频格式，也可在「同步记录」中尝试播放。</span>
+              </div>
+            </template>
           </template>
 
           <template v-if="index === current">
@@ -381,6 +409,22 @@ onBeforeUnmount(() => {
                 <span v-if="item.isImagePost">图文</span>
                 <span v-if="item.resolution">{{ item.resolution }}</span>
               </div>
+              <div
+                v-if="item.isImagePost && imageCount > 1"
+                class="feed-img-dots"
+                role="tablist"
+                aria-label="多图进度"
+              >
+                <button
+                  v-for="n in imageCount"
+                  :key="n"
+                  type="button"
+                  class="feed-img-dot"
+                  :class="{ active: n - 1 === imageIndex }"
+                  :aria-label="`第 ${n} 张，共 ${imageCount} 张`"
+                  @click.stop="imageIndex = n - 1"
+                ></button>
+              </div>
             </div>
 
             <div class="feed-actions">
@@ -389,7 +433,7 @@ onBeforeUnmount(() => {
                 <span v-else>{{ (item.author || '作').slice(0, 1) }}</span>
               </button>
 
-              <button type="button" class="feed-action" :class="{ off: muted }" @click="toggleMute">
+              <button v-if="!item.isImagePost" type="button" class="feed-action" :class="{ off: muted }" @click="toggleMute">
                 <svg v-if="!muted" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M11 5 6 9H2v6h4l5 4V5z" /><path d="M15.5 8.5a5 5 0 0 1 0 7" /><path d="M18.5 5.5a9 9 0 0 1 0 13" />
                 </svg>
@@ -399,7 +443,7 @@ onBeforeUnmount(() => {
                 <span>{{ muted ? '已静音' : '声音' }}</span>
               </button>
 
-              <button type="button" class="feed-action" :class="{ off: !autoNext }" @click="toggleAutoNext">
+              <button v-if="!item.isImagePost" type="button" class="feed-action" :class="{ off: !autoNext }" @click="toggleAutoNext">
                 <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M17 2l4 4-4 4" /><path d="M3 11V9a4 4 0 0 1 4-4h14" /><path d="M7 22l-4-4 4-4" /><path d="M21 13v2a4 4 0 0 1-4 4H3" />
                 </svg>
@@ -427,7 +471,7 @@ onBeforeUnmount(() => {
         <span v-if="props.items.length" class="feed-counter">{{ current + 1 }} / {{ Math.max(props.total, props.items.length) }}</span>
       </header>
 
-      <footer v-if="currentItem && !failed[currentItem.id]" class="feed-progress" :class="{ seeking }">
+      <footer v-if="currentItem && !currentIsImage && !failed[currentItem.id]" class="feed-progress" :class="{ seeking }">
         <span class="feed-time">{{ formatTime(currentTime) }} / {{ formatTime(duration) }}</span>
         <div
           class="feed-bar"
@@ -507,6 +551,75 @@ onBeforeUnmount(() => {
   height: 100%;
   object-fit: contain;
   cursor: pointer;
+}
+
+.feed-image {
+  cursor: default;
+}
+
+.feed-img-nav {
+  position: absolute;
+  top: 50%;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  color: #ffffff;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.3);
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+  transform: translateY(-50%);
+}
+
+.feed-img-nav.left { left: 16px; }
+.feed-img-nav.right { right: 16px; }
+
+.feed-img-count {
+  position: absolute;
+  top: 20px;
+  right: 16px;
+  z-index: 3;
+  padding: 3px 10px;
+  color: #ffffff;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.4);
+  font-size: 12px;
+}
+
+// 抖音式多图进度：置于底部信息区最下方（作者/标题/meta 之下），贴近播放器底边；随屏幕视口自适应放大；条数多时自动均分收窄，当前张高亮加长
+.feed-img-dots {
+  display: flex;
+  gap: clamp(4px, 0.7vw, 10px);
+  width: min(72%, 640px);
+  margin: 12px auto 0;
+}
+
+.feed-img-dot {
+  flex: 1 1 0;
+  min-width: 0;
+  height: clamp(4px, 0.9vh, 9px);
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  transition: background 0.15s ease, flex-grow 0.15s ease;
+
+  &.active {
+    flex-grow: 1.7;
+    background: #ffffff;
+  }
+}
+
+@media (max-width: 640px) {
+  .feed-img-dots { gap: clamp(3px, 1vw, 5px); width: min(80%, 420px); }
+  .feed-img-dot { height: clamp(3px, 1.1vh, 6px); }
 }
 
 .feed-error {

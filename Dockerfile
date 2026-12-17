@@ -1,29 +1,21 @@
-#See https://aka.ms/customizecontainer to learn how to customize your debug container and how Visual Studio uses this Dockerfile to build your images for faster debugging.
+# ---------- 编译阶段：SDK 6.0 发布后端产物 ----------
+FROM mcr.microsoft.com/dotnet/sdk:6.0 AS build
+WORKDIR /src
+COPY . .
+RUN dotnet publish dy.net.csproj -c Release -o /app/publish
 
-FROM mcr.microsoft.com/dotnet/aspnet:6.0 AS base
+# ---------- 运行阶段：复用官方镜像（前端 dist / ffmpeg 已在内），覆盖后端产物并加装 exiftool ----------
+FROM ccr.ccs.tencentyun.com/jianzhichu/dysync:latest AS runtime
 WORKDIR /app
-EXPOSE 10101
 
+# 覆盖编译后的后端 dll / 配置；官方镜像内 /app/app/dist 前端产物保留不动
+COPY --from=build /app/publish/ /app/
 
-RUN printf '%s\n' \
-      "deb https://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" \
-      "deb https://security.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware" \
-      "deb https://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware" \
-      "deb https://deb.debian.org/debian bookworm-backports main contrib non-free non-free-firmware" \
-      > /etc/apt/sources.list && \
-    apt-get -o Acquire::Retries=5 update && \
-    apt-get -o Acquire::Retries=5 install -y --no-install-recommends ffmpeg intel-media-va-driver-non-free mesa-va-drivers vainfo && \
+# exiftool：图片 EXIF 拍摄时间回写（缺失时降级只写 mtime）
+RUN apt-get -o Acquire::Retries=5 update && \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends libimage-exiftool-perl && \
     rm -rf /var/lib/apt/lists/*
 
-RUN ffmpeg -version
-
-COPY . .
-ARG BUILD_TIME=""
-ARG CHANGELOG=""
-ENV DYSYNC_BUILD_TIME=${BUILD_TIME}
-ENV DYSYNC_CHANGELOG=${CHANGELOG}
-LABEL net.dysync.build-time=${BUILD_TIME}
-LABEL net.dysync.changelog="${CHANGELOG}"
 ENV ASPNETCORE_URLS=http://*:10101
 ENV TZ=Asia/Shanghai
 ENTRYPOINT ["dotnet", "dy.net.dll"]

@@ -1,10 +1,15 @@
 using ClockSnowFlake;
 using dy.net.model.dto;
 using dy.net.model.entity;
+using dy.net.model.response;
 using dy.net.repository;
 using dy.net.utils;
+using Newtonsoft.Json;
 using Serilog;
 using SqlSugar;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 
 namespace dy.net.service
 {
@@ -16,18 +21,24 @@ namespace dy.net.service
         private readonly DouyinVideoRepository _dyCollectVideoRepository;
         private readonly DouyinCookieRepository douyinCookieRepository;
         private readonly DouyinVideoStatisticsService videoStatisticsService;
+        private readonly DouyinHttpClientService douyinHttpClientService;
+        private readonly DouyinFollowService douyinFollowService;
         private static readonly SemaphoreSlim VideoMutationLock = new(1, 1);
 
         public DouyinVideoService(
             DouyinVideoRepository dyCollectVideoRepository,
             DouyinCookieRepository douyinCookieRepository,
             ISqlSugarClient sqlSugarClient,
-            DouyinVideoStatisticsService videoStatisticsService)
+            DouyinVideoStatisticsService videoStatisticsService,
+            DouyinHttpClientService douyinHttpClientService,
+            DouyinFollowService douyinFollowService)
         {
             _dyCollectVideoRepository = dyCollectVideoRepository;
             this.douyinCookieRepository = douyinCookieRepository;
             this.sqlSugarClient = sqlSugarClient;
             this.videoStatisticsService = videoStatisticsService;
+            this.douyinHttpClientService = douyinHttpClientService;
+            this.douyinFollowService = douyinFollowService;
         }
 
 
@@ -162,11 +173,12 @@ namespace dy.net.service
 
         public async Task<(List<VideoStaticsItemDto> list, int totalCount)> GetAuthorStaticsPagedAsync(
             int pageIndex,
-            int pageSize)
+            int pageSize,
+            string keyword = null)
         {
             pageIndex = Math.Max(1, pageIndex);
             pageSize = Math.Clamp(pageSize, 10, 100);
-            return await videoStatisticsService.GetAuthorsPagedAsync(pageIndex, pageSize);
+            return await videoStatisticsService.GetAuthorsPagedAsync(pageIndex, pageSize, keyword?.Trim());
         }
 
         public async Task<(List<VideoStaticsItemDto> list, int totalCount)> SearchAuthorOptionsAsync(
@@ -209,7 +221,15 @@ namespace dy.net.service
         /// <returns></returns>
         public async Task<(List<DouyinVideo> list, int totalCount)> GetPagedAsync(DouyinVideoPageRequestDto dto)
         {
-            return await _dyCollectVideoRepository.GetPagedAsync(dto);
+            var (list, totalCount) = await _dyCollectVideoRepository.GetPagedAsync(dto);
+            // 附带上运行时图文判定与图片数量，供后台记录弹窗按图文/视频分流渲染
+            foreach (var v in list)
+            {
+                var isImage = IsImagePost(v);
+                v.IsImagePost = isImage;
+                v.ImageCount = isImage ? Math.Max(RealImageFiles(v).Count, 1) : 0;
+            }
+            return (list, totalCount);
         }
 
         public async Task<(List<DouyinVideo> list, int totalCount)> GetAuthorVideosPagedAsync(
@@ -250,10 +270,15 @@ namespace dy.net.service
             var list = videos.Select(video =>
             {
                 var type = DouyinFeedTypes.FromVideoType(video.ViedoType);
+                // poster 派生封面不计入图文；存在真实图片才判图文，否则按视频处理
+                var isImage = IsImagePost(video);
+                // 多图作品里可能混入图文动态小视频(mp4)，轮播只统计图片文件，避免序号错位
+                var imageFiles = isImage ? RealImageFiles(video) : new List<string>();
+                var imageCount = Math.Max(imageFiles.Count, isImage ? 1 : 0);
                 return new DouyinFeedItemDto
                 {
                     Id = video.Id,
-                    Title = video.VideoTitle,
+                    Title = VideoTitleGenerator.CleanDisplayTitle(video.VideoTitle, video.Author, video.AuthorId),
                     Author = video.Author,
                     AuthorId = video.AuthorId,
                     Type = type,
@@ -262,7 +287,8 @@ namespace dy.net.service
                     SyncTime = video.SyncTime,
                     Resolution = video.Resolution,
                     FileSize = video.FileSize,
-                    IsImagePost = video.IsMergeVideo == 1
+                    IsImagePost = isImage,
+                    ImageCount = imageCount
                 };
             }).ToList();
             return (list, totalCount);
@@ -350,6 +376,304 @@ namespace dy.net.service
         public async Task<DouyinVideo> GetById(string id)
         {
             return await _dyCollectVideoRepository.GetByIdAsync(id);
+        }
+
+        /// <summary>
+        /// 记录当前存活（磁盘上真实存在）的媒体文件路径，按稳定顺序返回；供信息流图文轮播取用。
+        /// </summary>
+        public async Task<List<string>> GetAliveFilesAsync(string id)
+        {
+            var video = await _dyCollectVideoRepository.GetByIdAsync(id);
+            return video == null ? new List<string>() : AliveFiles(video);
+        }
+
+        /// <summary>图文轮播取用的本地存活图片（已排除 mp4 等非图片文件）。</summary>
+        public async Task<List<string>> GetImageFilesAsync(string id)
+        {
+            var video = await _dyCollectVideoRepository.GetByIdAsync(id);
+            return video == null ? new List<string>() : ImageFiles(video);
+        }
+
+        /// <summary>
+        /// 从磁盘作者目录的「信息.txt」解析作者资料；取不到记录或目录时返回全空 DTO。
+        /// 仅负责磁盘信息，头像/企业认证等缺失项由调用方用关注表兜底。
+        /// </summary>
+        public async Task<AuthorProfileDto> GetAuthorProfileDiskAsync(string authorId, string authorName)
+        {
+            var dto = new AuthorProfileDto();
+            DouyinVideo video = null;
+
+            if (!string.IsNullOrWhiteSpace(authorId))
+            {
+                video = await _dyCollectVideoRepository
+                    .Query(x => x.AuthorId == authorId)
+                    .OrderByDescending(x => x.SyncTime)
+                    .FirstAsync();
+            }
+            if (video == null && !string.IsNullOrWhiteSpace(authorName))
+            {
+                video = await _dyCollectVideoRepository
+                    .Query(x => x.Author == authorName)
+                    .OrderByDescending(x => x.SyncTime)
+                    .FirstAsync();
+            }
+            if (video == null) return dto;
+
+            var alive = AliveFiles(video);
+            var firstFile = alive.FirstOrDefault() ?? video.VideoSavePath;
+            var authorDir = ResolveAuthorDir(firstFile);
+            if (string.IsNullOrWhiteSpace(authorDir)) return dto;
+
+            var info = AuthorInfoFile.Read(authorDir);
+            if (info.Count == 0) return dto;
+
+            dto.Name = AuthorInfoFile.GetString(info, "昵称");
+            dto.DouyinNo = AuthorInfoFile.GetString(info, "抖音号", "账号", "账号ID");
+            dto.Signature = AuthorInfoFile.GetString(info, "简介", "签名", "signature");
+            dto.Follow = AuthorInfoFile.ParseNumber(info, "关注", "FollowingCount");
+            dto.Fans = AuthorInfoFile.ParseNumber(info, "粉丝", "FollowerCount");
+            dto.Likes = AuthorInfoFile.ParseNumber(info, "获赞", "TotalFavorited", "点赞");
+            dto.IpLocation = AuthorInfoFile.GetString(info, "IP属地", "IP", "ip_location");
+            dto.HomeUrl = AuthorInfoFile.GetString(info, "主页", "主页链接");
+
+            // 信息.txt 未记录主页链接时，用关注表 sec_uid 兜底拼外链（关注博主）
+            if (string.IsNullOrWhiteSpace(dto.HomeUrl))
+            {
+                var follow = await douyinFollowService.GetAuthorProfileAsync(authorId, authorName);
+                if (!string.IsNullOrWhiteSpace(follow?.SecUid))
+                    dto.HomeUrl = "https://www.douyin.com/user/" + follow.SecUid;
+            }
+            return dto;
+        }
+
+        /// <summary>
+        /// 由落盘文件路径反推作者目录：<根>/<作者目录>/<年份>/<文件>；
+        /// 文件所在目录名是 4 位年份时再上一级，否则当前目录即作者目录。
+        /// </summary>
+        private static string ResolveAuthorDir(string file)
+        {
+            if (string.IsNullOrWhiteSpace(file)) return null;
+            var dir = Path.GetDirectoryName(file);
+            if (string.IsNullOrWhiteSpace(dir)) return null;
+            var leaf = Path.GetFileName(dir);
+            if (leaf.Length == 4 && int.TryParse(leaf, out var year) && year is >= 1970 and <= 2100)
+                return Path.GetDirectoryName(dir);
+            return dir;
+        }
+
+        /// <summary>
+        /// 在线同步单个博主的最新资料（关注/粉丝/获赞/简介/IP/抖音号），回写磁盘「信息.txt」。
+        /// 返回 (刷新后的资料, 错误信息)；成功时错误信息为 null。
+        /// </summary>
+        public async Task<(AuthorProfileDto Profile, string Error)> SyncAuthorProfileAsync(string authorId, string authorName)
+        {
+            var empty = new AuthorProfileDto();
+            DouyinVideo video = null;
+
+            if (!string.IsNullOrWhiteSpace(authorId))
+            {
+                video = await _dyCollectVideoRepository
+                    .Query(x => x.AuthorId == authorId)
+                    .OrderByDescending(x => x.SyncTime)
+                    .FirstAsync();
+            }
+            if (video == null && !string.IsNullOrWhiteSpace(authorName))
+            {
+                video = await _dyCollectVideoRepository
+                    .Query(x => x.Author == authorName)
+                    .OrderByDescending(x => x.SyncTime)
+                    .FirstAsync();
+            }
+            if (video == null) return (empty, "未找到该博主的本地记录");
+
+            var alive = AliveFiles(video);
+            var firstFile = alive.FirstOrDefault() ?? video.VideoSavePath;
+            var authorDir = ResolveAuthorDir(firstFile);
+            if (string.IsNullOrWhiteSpace(authorDir)) return (empty, "未定位到博主磁盘目录");
+
+            // Cookie：优先记录所属账号，兜底取第一个有效 Cookie
+            DouyinCookie cookie = null;
+            if (!string.IsNullOrWhiteSpace(video.CookieId))
+                cookie = await douyinCookieRepository.GetFirstAsync(x => x.Id == video.CookieId);
+            if (cookie == null)
+            {
+                var all = await douyinCookieRepository.GetListAsync(x => !string.IsNullOrWhiteSpace(x.Cookies));
+                cookie = all.FirstOrDefault();
+            }
+            if (cookie == null || string.IsNullOrWhiteSpace(cookie.Cookies))
+                return (empty, "没有可用的登录 Cookie");
+
+            // sec_uid：关注表优先 → 信息.txt 主页链接兜底；缺失时用数字 AuthorId 走 user_id 兜底查询
+            var follow = await douyinFollowService.GetAuthorProfileAsync(authorId, authorName);
+            var secUid = follow?.SecUid;
+            if (string.IsNullOrWhiteSpace(secUid))
+            {
+                var info = AuthorInfoFile.Read(authorDir);
+                secUid = AuthorInfoFile.TryExtractSecUid(AuthorInfoFile.GetString(info, "主页", "主页链接"));
+            }
+            var authorUid = video.AuthorId;
+            if (string.IsNullOrWhiteSpace(secUid) && string.IsNullOrWhiteSpace(authorUid))
+                return (empty, "缺少作者标识，无法在线同步（未在关注表、未记录主页链接，且本地记录无作者 uid）");
+
+            var profile = await douyinHttpClientService.GetAuthorProfileAsync(secUid, authorUid, cookie.Cookies);
+            if (profile == null) return (empty, "抖音接口未返回该博主资料");
+
+            // 主页链接：优先用接口回带的 sec_uid，其次已有 sec_uid，最后退回数字 uid
+            var resolvedSec = !string.IsNullOrWhiteSpace(profile.SecUid) ? profile.SecUid : secUid;
+            var homeKey = !string.IsNullOrWhiteSpace(resolvedSec) ? resolvedSec : authorUid;
+            var homeUrl = "https://www.douyin.com/user/" + homeKey;
+            AuthorInfoFile.Write(authorDir,
+                profile.Nickname, profile.AccountKey, profile.IpLocation, profile.Signature,
+                profile.FollowingCount, profile.FollowerCount, profile.TotalFavorited, homeUrl);
+
+            // 在线资料里的头像 URL 回填 DB（老记录远程头像地址可能为空），再落盘到作者目录「头像.jpg」
+            var avatarUrl = ExtractAuthorAvatarUrl(profile);
+            if (!string.IsNullOrWhiteSpace(avatarUrl))
+            {
+                var byAuthor = await GetByAuthorId(video.AuthorId);
+                var avatarChanged = false;
+                foreach (var r in byAuthor)
+                {
+                    if (string.IsNullOrWhiteSpace(r.AuthorAvatarUrl))
+                    {
+                        r.AuthorAvatarUrl = avatarUrl;
+                        avatarChanged = true;
+                    }
+                }
+                if (avatarChanged) await _dyCollectVideoRepository.UpdateRangeAsync(byAuthor);
+                video.AuthorAvatarUrl = avatarUrl;
+            }
+            await EnsureAuthorAvatarAsync(video, avatarUrl);
+
+            var refreshed = await GetAuthorProfileDiskAsync(authorId, authorName);
+            // 头像/企业认证磁盘不落盘，仍从关注表兜底
+            refreshed.Icon = follow?.UperAvatar ?? refreshed.Icon;
+            refreshed.Enterprise = follow?.Enterprise ?? refreshed.Enterprise;
+            return (refreshed, null);
+        }
+
+        /// <summary>
+        /// 批量同步库内全部作者的最新资料与头像（逐个隔离异常，不因单个失败中断整批）。
+        /// 返回总数、成功数、失败数及逐作者明细。
+        /// </summary>
+        public async Task<object> SyncAllAuthorProfilesAsync()
+        {
+            var (authors, _) = await videoStatisticsService.GetAuthorsPagedAsync(1, 1000, null);
+            var items = new List<object>();
+            var success = 0;
+            var failed = 0;
+
+            foreach (var author in authors)
+            {
+                var authorId = author.UperId;
+                var authorName = author.Name;
+                try
+                {
+                    var (_, error) = await SyncAuthorProfileAsync(authorId, authorName);
+                    if (!string.IsNullOrWhiteSpace(error))
+                    {
+                        failed++;
+                        items.Add(new { authorId, name = authorName, ok = false, error });
+                    }
+                    else
+                    {
+                        success++;
+                        items.Add(new { authorId, name = authorName, ok = true, error = (string)null });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "批量同步作者资料失败：{Author}", authorName);
+                    failed++;
+                    items.Add(new { authorId, name = authorName, ok = false, error = ex.Message });
+                }
+            }
+
+            return new
+            {
+                total = authors.Count,
+                success,
+                failed,
+                items
+            };
+        }
+
+        /// <summary>
+        /// 确保作者头像已落盘到作者目录「头像.jpg」：DB 已有本地路径直接返回；
+        /// 磁盘约定头像存在则回填；都没有时由服务端从 CDN 下载落盘并回填该作者记录。
+        /// <paramref name="remoteUrlOverride"/> 为在线同步到的头像地址，优先于 DB 里的远程地址。
+        /// 返回本地头像路径；无法获取返回 null。
+        /// </summary>
+        public async Task<string> EnsureAuthorAvatarAsync(DouyinVideo video, string remoteUrlOverride = null)
+        {
+            if (video == null) return null;
+
+            if (IsExistingLocalImage(video.AuthorAvatar)) return video.AuthorAvatar;
+
+            var alive = AliveFiles(video);
+            var firstFile = alive.FirstOrDefault() ?? video.VideoSavePath;
+            var authorDir = ResolveAuthorDir(firstFile);
+            if (string.IsNullOrWhiteSpace(authorDir)) return null;
+
+            var localAvatar = Path.Combine(authorDir, "头像.jpg");
+            if (IsExistingLocalImage(localAvatar))
+            {
+                await BackfillAuthorAvatarAsync(video.AuthorId, localAvatar);
+                return localAvatar;
+            }
+
+            var remoteUrl = !string.IsNullOrWhiteSpace(remoteUrlOverride) ? remoteUrlOverride : video.AuthorAvatarUrl;
+            if (string.IsNullOrWhiteSpace(remoteUrl)
+                || !Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                return null;
+
+            string cookie = string.Empty;
+            if (!string.IsNullOrWhiteSpace(video.CookieId))
+            {
+                var ck = await douyinCookieRepository.GetFirstAsync(x => x.Id == video.CookieId);
+                cookie = ck?.Cookies ?? string.Empty;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(authorDir);
+                var (success, saved) = await douyinHttpClientService.DownloadAsync(remoteUrl, localAvatar, cookie);
+                if (!success || !IsExistingLocalImage(saved)) return null;
+                await BackfillAuthorAvatarAsync(video.AuthorId, saved);
+                return saved;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "补下载作者头像失败 AuthorId={AuthorId}", video.AuthorId);
+                return null;
+            }
+        }
+
+        /// <summary>把作者目录下的头像路径回填到该作者全部记录。</summary>
+        private async Task BackfillAuthorAvatarAsync(string authorId, string localAvatar)
+        {
+            if (string.IsNullOrWhiteSpace(authorId) || string.IsNullOrWhiteSpace(localAvatar)) return;
+            var records = await GetByAuthorId(authorId);
+            if (records == null || records.Count == 0) return;
+            foreach (var r in records) r.AuthorAvatar = localAvatar;
+            await _dyCollectVideoRepository.UpdateRangeAsync(records);
+        }
+
+        /// <summary>从在线作者资料提取头像大图地址（大图优先，缩略图兜底）。</summary>
+        private static string ExtractAuthorAvatarUrl(Author author)
+        {
+            if (author == null) return null;
+            return author.AvatarLarger?.UrlList?.FirstOrDefault(u => !string.IsNullOrWhiteSpace(u))
+                ?? author.AvatarThumb?.UrlList?.FirstOrDefault(u => !string.IsNullOrWhiteSpace(u));
+        }
+
+        private static bool IsExistingLocalImage(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            var ext = Path.GetExtension(path).ToLowerInvariant();
+            if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp") return false;
+            return File.Exists(path);
         }
 
         /// <summary>
@@ -580,6 +904,295 @@ namespace dy.net.service
             }).OrderBy(x=>x.Date)
               .ToList();
             return resultData;
+        }
+
+        /// <summary>
+        /// 磁盘与数据库双向对账：
+        /// 1) 扫描五分类目录，磁盘有、数据库缺的作品补建记录（漏统）；
+        /// 2) 数据库记录对应文件已在磁盘删除的，清理记录（虚高）；部分丢失则修正文件清单与大小；
+        /// 3) 最后重建统计，使数据看板与磁盘一致。
+        /// </summary>
+        public async Task<ReconcileResultDto> ReconcileWithDiskAsync()
+        {
+            var result = new ReconcileResultDto();
+            var cookies = await douyinCookieRepository.GetAllCookiesAsync();
+
+            var groups = new List<DiskInventoryScanner.DiskMediaGroup>();
+            foreach (var ck in cookies)
+            {
+                ScanRoot(ck.Id, ck.SavePath, VideoTypeEnum.dy_collects, groups, result.SkippedFiles);
+                ScanRoot(ck.Id, ck.FavSavePath, VideoTypeEnum.dy_favorite, groups, result.SkippedFiles);
+                ScanRoot(ck.Id, ck.UpSavePath, VideoTypeEnum.dy_follows, groups, result.SkippedFiles);
+                ScanRoot(ck.Id, ck.MixPath, VideoTypeEnum.dy_mix, groups, result.SkippedFiles);
+                ScanRoot(ck.Id, ck.SeriesPath, VideoTypeEnum.dy_series, groups, result.SkippedFiles);
+            }
+            result.TotalDiskFiles = groups.Sum(g => g.Files.Count);
+
+            var existing = await _dyCollectVideoRepository.GetAllAsync();
+            var existingById = existing
+                .Where(v => !string.IsNullOrWhiteSpace(v.AwemeId))
+                .GroupBy(v => v.AwemeId.Trim())
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+            // 昵称 → 已有 AuthorId：目录短号/内部 uid 不一致的同一作者，对齐到已有作者账号，避免看板拆成两组
+            var nickToAuthorId = existing
+                .Where(v => !string.IsNullOrWhiteSpace(v.AuthorId))
+                .Select(v => new { Nick = DiskInventoryScanner.SplitAuthorDir(v.Author).Nick, v.AuthorId })
+                .Where(x => !string.IsNullOrWhiteSpace(x.Nick))
+                .GroupBy(x => x.Nick.Trim(), StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First().AuthorId, StringComparer.Ordinal);
+
+            var diskByAweme = groups
+                .Where(g => !string.IsNullOrWhiteSpace(g.AwemeId))
+                .GroupBy(g => g.AwemeId)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+            var toInsert = new List<DouyinVideo>();
+            var toDelete = new List<DouyinVideo>();
+            var toRepair = new List<DouyinVideo>();
+
+            // 磁盘 → 数据库：缺失作品补建；已存在作品把磁盘新增文件并入清单、移除磁盘已删文件
+            foreach (var g in groups)
+            {
+                if (existingById.TryGetValue(g.AwemeId, out var rec))
+                {
+                    var saved = ParseSavedFiles(rec);
+                    var alive = saved.Where(File.Exists).ToHashSet(StringComparer.Ordinal);
+                    if (!string.IsNullOrWhiteSpace(rec.VideoSavePath) && File.Exists(rec.VideoSavePath))
+                        alive.Add(rec.VideoSavePath);
+                    foreach (var f in g.Files) alive.Add(f);
+
+                    var aliveList = alive.OrderBy(x => x, StringComparer.Ordinal).ToList();
+                    var changed = aliveList.Count != saved.Count
+                        || saved.Any(s => !alive.Contains(s))
+                        || rec.OnlyImgOrOnlyMp3 != g.IsImagePost;
+
+                    // 作者名只存昵称，账号单独存 AuthorId；整串「昵称@账号」拆分修正
+                    var (dirNick, dirAccount) = DiskInventoryScanner.SplitAuthorDir(rec.Author);
+                    if (rec.Author?.Contains('@') == true)
+                    {
+                        rec.Author = string.IsNullOrWhiteSpace(dirNick) ? g.AuthorNick : dirNick;
+                        changed = true;
+                    }
+                    if (string.IsNullOrWhiteSpace(rec.AuthorId))
+                    {
+                        rec.AuthorId = string.IsNullOrWhiteSpace(dirAccount) ? g.AuthorAccount : dirAccount;
+                        rec.DyUserId = rec.AuthorId;
+                        changed = true;
+                    }
+                    if (string.IsNullOrWhiteSpace(rec.AuthorAvatar) && !string.IsNullOrWhiteSpace(g.AuthorAvatarPath))
+                    {
+                        rec.AuthorAvatar = g.AuthorAvatarPath;
+                        changed = true;
+                    }
+
+                    if (changed)
+                    {
+                        rec.VideoSavePath = PickPrimaryFile(aliveList);
+                        rec.SavedFiles = JsonConvert.SerializeObject(aliveList);
+                        rec.FileSize = aliveList.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0);
+                        rec.OnlyImgOrOnlyMp3 = g.IsImagePost;
+                        toRepair.Add(rec);
+                    }
+                    continue;
+                }
+
+                var resolveAccount = nickToAuthorId.TryGetValue(g.AuthorNick ?? "", out var existId) ? existId : g.AuthorAccount;
+                var video = new DouyinVideo
+                {
+                    Id = IdGener.GetLong().ToString(),
+                    AwemeId = g.AwemeId,
+                    Author = g.AuthorNick,
+                    AuthorId = resolveAccount,
+                    DyUserId = resolveAccount,
+                    AuthorAvatar = g.AuthorAvatarPath,
+                    CookieId = g.CookieId,
+                    ViedoType = g.Type,
+                    VideoTitle = g.Title ?? $"{g.AuthorNick}-{g.CreateTime:yyyy-MM-dd}",
+                    VideoSavePath = PickPrimaryFile(g.Files),
+                    SavedFiles = JsonConvert.SerializeObject(g.Files),
+                    FileSize = g.TotalSize,
+                    OnlyImgOrOnlyMp3 = g.IsImagePost,
+                    IsMergeVideo = 0,
+                    CreateTime = g.CreateTime,
+                    SyncTime = DateTime.Now,
+                    FileHash = null,
+                    VideoUrl = null,
+                    Tag1 = null,
+                };
+                toInsert.Add(video);
+            }
+
+            // 数据库 → 磁盘：记录对应磁盘组已不存在的清理；仍有残留文件的修正清单
+            foreach (var v in existing)
+            {
+                var key = string.IsNullOrWhiteSpace(v.AwemeId) ? "" : v.AwemeId.Trim();
+                if (diskByAweme.ContainsKey(key)) continue;
+
+                var alive = AliveFiles(v);
+                if (alive.Count == 0)
+                {
+                    toDelete.Add(v);
+                    continue;
+                }
+
+                var saved = ParseSavedFiles(v);
+                if (saved.Count != alive.Count || saved.Any(s => !alive.Contains(s)))
+                {
+                    v.VideoSavePath = alive[0];
+                    v.SavedFiles = JsonConvert.SerializeObject(alive);
+                    v.FileSize = alive.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0);
+                    toRepair.Add(v);
+                }
+            }
+
+            // 同一昵称存在多个账号标识（短号/内部 uid）时，对齐到出现次数最多的 AuthorId，避免看板拆成两组
+            var existingAlive = existing.Where(v => !toDelete.Contains(v)).ToList();
+            foreach (var ag in existingAlive
+                .Where(v => !string.IsNullOrWhiteSpace(v.Author))
+                .GroupBy(v => DiskInventoryScanner.SplitAuthorDir(v.Author).Nick.Trim(), StringComparer.Ordinal))
+            {
+                var byId = ag.Where(v => !string.IsNullOrWhiteSpace(v.AuthorId))
+                    .GroupBy(v => v.AuthorId, StringComparer.Ordinal)
+                    .OrderByDescending(g => g.Count())
+                    .ToList();
+                if (byId.Count <= 1) continue;
+                var mainId = byId[0].Key;
+                foreach (var v in ag.Where(x => x.AuthorId != mainId))
+                {
+                    v.AuthorId = mainId;
+                    v.DyUserId = mainId;
+                    if (!toRepair.Contains(v)) toRepair.Add(v);
+                }
+            }
+
+            await WithVideoMutationLockAsync(async () =>
+                await _dyCollectVideoRepository.UseTranAsync(async () =>
+                {
+                    if (toInsert.Count > 0) await _dyCollectVideoRepository.InsertRangeAsync(toInsert);
+                    if (toRepair.Count > 0) await _dyCollectVideoRepository.UpdateRangeAsync(toRepair);
+                    if (toDelete.Count > 0) await _dyCollectVideoRepository.DeleteByIdsAsync(toDelete.Select(x => x.Id).Cast<object>());
+                }, ex => Log.Error(ex, "磁盘对账写库失败")));
+
+            result.AddedGroups = toInsert.Count;
+            result.RemovedRecords = toDelete.Count;
+            result.RepairedRecords = toRepair.Count;
+
+            // 重建统计，保证看板与磁盘对齐
+            await videoStatisticsService.RebuildAsync();
+
+            var after = await _dyCollectVideoRepository.GetAllAsync();
+            result.TotalRecords = after.Count;
+            result.TypeCounts = after
+                .GroupBy(x => x.ViedoType.GetDesc())
+                .ToDictionary(g => g.Key, g => (long)g.Count());
+
+            Log.Information("磁盘对账完成：补建 {Added} 条，清理 {Removed} 条，修正 {Repaired} 条，现存 {Total} 条，磁盘文件 {Files} 个",
+                result.AddedGroups, result.RemovedRecords, result.RepairedRecords, result.TotalRecords, result.TotalDiskFiles);
+
+            return result;
+        }
+
+        private static void ScanRoot(string cookieId, string path, VideoTypeEnum type,
+            List<DiskInventoryScanner.DiskMediaGroup> groups, List<string> skipped)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            groups.AddRange(DiskInventoryScanner.ScanRoot(path, type, cookieId, skipped));
+        }
+
+        private static List<string> ParseSavedFiles(DouyinVideo v)
+        {
+            if (string.IsNullOrWhiteSpace(v.SavedFiles)) return new List<string>();
+            try { return JsonConvert.DeserializeObject<List<string>>(v.SavedFiles) ?? new List<string>(); }
+            catch { return new List<string>(); }
+        }
+
+        private static List<string> AliveFiles(DouyinVideo v)
+        {
+            var list = new List<string>();
+            if (!string.IsNullOrWhiteSpace(v.VideoSavePath) && File.Exists(v.VideoSavePath))
+                list.Add(v.VideoSavePath);
+            foreach (var f in ParseSavedFiles(v))
+            {
+                if (!string.IsNullOrWhiteSpace(f) && File.Exists(f) && !list.Contains(f))
+                    list.Add(f);
+            }
+            return list;
+        }
+
+        private static readonly HashSet<string> ImageExts = new(StringComparer.OrdinalIgnoreCase)
+        { ".jpg", ".jpeg", ".png", ".webp" };
+
+        private static readonly HashSet<string> VideoExts = new(StringComparer.OrdinalIgnoreCase)
+        { ".mp4", ".mov", ".webm", ".m4v" };
+
+        private static bool IsImageFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            var ext = Path.GetExtension(path);
+            if (ImageExts.Contains(ext)) return true;
+            // 无扩展名的旧残留文件：按文件头魔数兜底识别，避免图文图片被漏判
+            return string.IsNullOrEmpty(ext) && File.Exists(path)
+                && MediaFormatDetector.DetectImageMagic(path) != null;
+        }
+
+        private static bool IsVideoFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            var ext = Path.GetExtension(path);
+            if (VideoExts.Contains(ext)) return true;
+            // 无扩展名的旧残留文件：按文件头魔数兜底识别（图文 Live 动图 mp4 等）
+            return string.IsNullOrEmpty(ext) && File.Exists(path)
+                && MediaFormatDetector.DetectVideoExt(path) != null;
+        }
+
+        /// <summary>#33 兜底抽帧生成的封面海报（&lt;stem&gt;-poster.jpg），属派生封面，不计入图文原图。</summary>
+        private static bool IsPosterFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            var stem = Path.GetFileNameWithoutExtension(path);
+            return stem.EndsWith("-poster", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>存活的主视频文件（图文 Live 动图亦属视频，图文判定由真实图片主导，互不冲突）。</summary>
+        private static List<string> VideoFiles(DouyinVideo v)
+            => AliveFiles(v).Where(IsVideoFile).ToList();
+
+        /// <summary>图文原图：存活图片中排除 poster 派生封面。</summary>
+        private static List<string> RealImageFiles(DouyinVideo v)
+            => AliveFiles(v).Where(IsImageFile).Where(f => !IsPosterFile(f)).ToList();
+
+        /// <summary>存活文件中只保留图片（排除图文动态小视频 mp4 等），顺序稳定。</summary>
+        private static List<string> ImageFiles(DouyinVideo v) => RealImageFiles(v);
+
+        /// <summary>
+        /// 判定是否图文作品：存在真实图片即图文（图文 Live 动图 mp4 不影响）；
+        /// 只有视频（poster 封面不算图片）则为视频；盘上无存活文件时回退旧标记。
+        /// </summary>
+        private static bool IsImagePost(DouyinVideo v)
+        {
+            if (AliveFiles(v).Count == 0) return v.OnlyImgOrOnlyMp3;
+            return RealImageFiles(v).Count > 0;
+        }
+
+        /// <summary>挑选主路径：图文优先真实原图（排除 poster 封面），视频优先主 mp4，避免海报图被当成主文件。</summary>
+        private static string PickPrimaryFile(List<string> alive)
+        {
+            if (alive == null || alive.Count == 0) return null;
+            var image = alive.FirstOrDefault(f => IsImageFile(f) && !IsPosterFile(f));
+            if (image != null) return image;
+            var video = alive.FirstOrDefault(IsVideoFile);
+            return video ?? alive[0];
+        }
+
+        /// <summary>解析实际可播放的视频文件：主路径为图片/poster 时从清单兜底找主视频；纯图文无视频时返回 null，不再把图片当视频流。</summary>
+        public string ResolvePlayablePath(DouyinVideo v)
+        {
+            if (v == null) return null;
+            if (!string.IsNullOrWhiteSpace(v.VideoSavePath)
+                && File.Exists(v.VideoSavePath) && IsVideoFile(v.VideoSavePath))
+                return v.VideoSavePath;
+            return VideoFiles(v).FirstOrDefault();
         }
 
         /// <summary>

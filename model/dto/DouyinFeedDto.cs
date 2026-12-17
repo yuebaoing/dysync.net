@@ -66,9 +66,14 @@ namespace dy.net.model.dto
         public long FileSize { get; set; }
 
         /// <summary>
-        /// 是否由图文合成的视频
+        /// 是否为图文作品（本地保存的是图片而非 mp4）
         /// </summary>
         public bool IsImagePost { get; set; }
+
+        /// <summary>
+        /// 图文作品的图片数量；视频作品为 0
+        /// </summary>
+        public int ImageCount { get; set; }
     }
 
     /// <summary>
@@ -145,6 +150,39 @@ namespace dy.net.model.dto
         /// 已同步视频涉及的作者数
         /// </summary>
         public int Authors { get; set; }
+    }
+
+    /// <summary>
+    /// 博主主页顶部展示的作者资料（来源：磁盘作者目录「信息.txt」，关注表兜底）。
+    /// </summary>
+    public class AuthorProfileDto
+    {
+        public string Name { get; set; }
+
+        public string DouyinNo { get; set; }
+
+        /// <summary>简介 / 个性签名。</summary>
+        public string Signature { get; set; }
+
+        public string Enterprise { get; set; }
+
+        /// <summary>头像（站内端点或 CDN URL）。</summary>
+        public string Icon { get; set; }
+
+        /// <summary>关注数；缺失为 null。</summary>
+        public long? Follow { get; set; }
+
+        /// <summary>粉丝数；缺失为 null。</summary>
+        public long? Fans { get; set; }
+
+        /// <summary>获赞数；缺失为 null。</summary>
+        public long? Likes { get; set; }
+
+        /// <summary>IP 属地。</summary>
+        public string IpLocation { get; set; }
+
+        /// <summary>抖音主页链接。</summary>
+        public string HomeUrl { get; set; }
     }
 
     /// <summary>

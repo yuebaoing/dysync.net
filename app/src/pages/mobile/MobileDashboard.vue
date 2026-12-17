@@ -29,6 +29,9 @@
                   </div>
                 </div>
               </div>
+              <a-button type="primary" size="small" :loading="reconciling" @click="handleReconcile" style="margin-left:10px;flex-shrink:0;">
+                同步磁盘
+              </a-button>
             </div>
             <div class="stat-subitems">
               <div class="subitem" :title="`我喜欢的视频数: ${favoriteCount} (占用: ${favoriteSize}G)`">
@@ -511,6 +514,7 @@ interface QuaryParam {
 // ========== 原有仪表盘状态 ==========
 const totalVideos = ref<number>(0);
 const fileSizeTotal = ref<string>('0.00');
+const reconciling = ref<boolean>(false);
 const favoriteCount = ref<number>(0);
 const collectCount = ref<number>(0);
 const followCount = ref<number>(0);
@@ -688,6 +692,27 @@ const loadDashboardData = async () => {
     videoSeriesSize.value = res.data.videoSeriesSize || '0.00';
   } catch (err) {
     console.error('加载仪表盘数据失败：', err);
+  }
+};
+
+const handleReconcile = async () => {
+  reconciling.value = true;
+  try {
+    const res = await useApiStore().ReconcileVideoStatics();
+    if (res?.code !== 0) {
+      message.error(res?.message || '磁盘对账失败');
+      return;
+    }
+    const d = res.data ?? {};
+    message.success(
+      `对账完成：补建 ${d.addedGroups ?? 0} 条，清理 ${d.removedRecords ?? 0} 条，修正 ${d.repairedRecords ?? 0} 条，现存 ${d.totalRecords ?? 0} 条`
+    );
+    await loadDashboardData();
+  } catch (err: any) {
+    console.error('磁盘对账失败：', err);
+    message.error(err?.message || '磁盘对账失败');
+  } finally {
+    reconciling.value = false;
   }
 };
 const loadLogData = async () => {
@@ -1435,7 +1460,8 @@ html.dark-mode .enable-sync-label {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
 }
 .stat-meta {
   font-size: 14px;

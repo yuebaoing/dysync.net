@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { message, Modal } from 'ant-design-vue';
 import { useApiStore } from '@/store';
 import FeedPlayer from './FeedPlayer.vue';
 import AuthorAutocomplete from '@/components/AuthorAutocomplete.vue';
@@ -114,7 +115,19 @@ let authorsVersion = 0;
 let lastOpenedAuthorId = '';
 
 // ===== 博主主页 =====
-const profile = ref({ name: '', signature: '', douyinNo: '', enterprise: '', icon: '' });
+const profile = ref({
+  name: '',
+  signature: '',
+  douyinNo: '',
+  enterprise: '',
+  icon: '',
+  follow: null as number | null,
+  fans: null as number | null,
+  likes: null as number | null,
+  ipLocation: '',
+  homeUrl: '',
+});
+const syncing = ref(false);
 const authorSummary = ref<FeedSummary>(emptySummary());
 
 // ===== 视频列表（全部视频，或某位博主的视频） =====
@@ -134,6 +147,7 @@ let videosVersion = 0;
 const imageFailed = reactive<Record<string, boolean>>({});
 const playerOpen = ref(false);
 const playerIndex = ref(0);
+const deletingId = ref('');
 
 const loadMoreRef = ref<HTMLElement | null>(null);
 let observer: IntersectionObserver | null = null;
@@ -149,9 +163,6 @@ const accountName = computed(() => {
 const authorName = computed(
   () => profile.value.name || currentAuthor.value?.name || items.value[0]?.author || '未知博主'
 );
-
-// 博主头像取自他的某一条视频：优先用列表带过来的，其次是已加载的第一条
-const authorSampleId = computed(() => currentAuthor.value?.sample || items.value[0]?.id || '');
 
 // 分类标签只显示有内容的；博主主页里如果只有一种分类就不显示这一行
 const typeTabs = computed(() => {
@@ -171,6 +182,30 @@ function newSeed() {
 
 const coverUrl = (videoId: string) => `/api/video/cover/${encodeURIComponent(videoId)}`;
 const avatarUrl = (videoId: string) => `/api/video/avatar/${encodeURIComponent(videoId)}`;
+const avatarByAuthorUrl = (authorId: string) => `/api/video/avatar/by-author/${encodeURIComponent(authorId)}`;
+
+// 主页头像：站内 by-author 端点优先（本地落盘图，规避 CDN 防盗链）；站内失败回退资料接口带的远程 icon
+const profileAvatarSrc = computed(() => {
+  const failed = !!imageFailed[`avatar-profile-${authorId.value}`];
+  const primary = authorId.value ? avatarByAuthorUrl(authorId.value) : profile.value.icon;
+  if (failed && profile.value.icon && !profile.value.icon.startsWith('/api/')) return profile.value.icon;
+  return primary;
+});
+
+function onProfileAvatarError() {
+  imageFailed[`avatar-profile-${authorId.value}`] = true;
+}
+
+// 数字格式化：过万显示 x.x 万，过千显示千，否则原值
+const fmtCount = (n: number | null): string => {
+  if (n == null) return '-';
+  if (n >= 10000) {
+    const w = n / 10000;
+    return `${w >= 100 ? Math.round(w) : w.toFixed(1).replace(/\.0$/, '')}万`;
+  }
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}千`;
+  return String(n);
+};
 
 async function loadSummary() {
   try {
@@ -385,6 +420,37 @@ function onPlayerAuthor(item: FeedItem) {
   openAuthor({ authorId: item.authorId, name: item.author, sampleVideoId: item.id });
 }
 
+// 永久删除：连同本地文件一并删除，记录移入删除表、以后不再下载
+function handleDelete(item: FeedItem) {
+  if (!item.id || deletingId.value) return;
+  Modal.confirm({
+    title: '确认永久删除',
+    content: '您确定要永久删除这条作品吗？本地文件会一并删除，此操作不可撤销，以后也不会再下载。',
+    okText: '永久删除',
+    cancelText: '取消',
+    okType: 'danger',
+    onOk: async () => {
+      deletingId.value = item.id;
+      try {
+        const res = await useApiStore().DeleteVideo(item.id);
+        if (res?.code === 0) {
+          message.success('永久删除成功，以后不会再下载。');
+          items.value = items.value.filter((x) => x.id !== item.id);
+          total.value = Math.max(0, total.value - 1);
+          if (authorSummary.value.total > 0) authorSummary.value.total -= 1;
+        } else {
+          message.error(res?.message || '永久删除失败');
+        }
+      } catch (error) {
+        console.error('永久删除失败', error);
+        message.error('作品永久删除失败，请稍后再试');
+      } finally {
+        deletingId.value = '';
+      }
+    },
+  });
+}
+
 function goBack() {
   if (inProfile.value) {
     // 从列表点进来的直接后退；通过带 author 参数的链接进来的，去掉参数回到博主列表
@@ -396,7 +462,10 @@ function goBack() {
 }
 
 async function loadProfile(id: string) {
-  profile.value = { name: '', signature: '', douyinNo: '', enterprise: '', icon: '' };
+  profile.value = {
+    name: '', signature: '', douyinNo: '', enterprise: '', icon: '',
+    follow: null, fans: null, likes: null, ipLocation: '', homeUrl: '',
+  };
   authorSummary.value = emptySummary();
   try {
     const [profileRes, summaryRes] = await Promise.all([
@@ -409,6 +478,28 @@ async function loadProfile(id: string) {
     if (summaryRes?.data) authorSummary.value = { ...emptySummary(), ...summaryRes.data };
   } catch (error) {
     console.error('加载博主资料失败：', error);
+  }
+}
+
+async function onSyncProfile() {
+  if (!authorId.value || syncing.value) return;
+  syncing.value = true;
+  try {
+    const resp = await useApiStore().SyncAuthorProfile(authorId.value, currentAuthor.value?.name || '');
+    if (resp?.code === 0 && resp.data) {
+      profile.value = { ...profile.value, ...resp.data };
+      // 同步落盘后清掉此前头像加载失败的缓存，让主页头像重新拉取本地图
+      delete imageFailed[`avatar-profile-${authorId.value}`];
+      message.success('资料已同步');
+    } else {
+      message.error(resp?.message || '同步失败');
+    }
+  } catch (error) {
+    console.error('同步博主资料失败：', error);
+    const msg = error?.message || error?.msg || error?.error;
+    message.error(msg || '同步失败，请稍后重试');
+  } finally {
+    syncing.value = false;
   }
 }
 
@@ -504,11 +595,11 @@ onBeforeUnmount(() => {
 
       <div class="md-profile-avatar">
         <img
-          v-if="authorSampleId && !imageFailed[`avatar-${authorSampleId}`]"
-          :src="avatarUrl(authorSampleId)"
+          v-if="profileAvatarSrc && !imageFailed[`avatar-profile-${authorId}`]"
+          :src="profileAvatarSrc"
           :alt="authorName"
           referrerpolicy="no-referrer"
-          @error="imageFailed[`avatar-${authorSampleId}`] = true"
+          @error="onProfileAvatarError"
         />
         <span v-else>{{ authorName.slice(0, 1) }}</span>
       </div>
@@ -518,17 +609,44 @@ onBeforeUnmount(() => {
           {{ authorName }}
           <span v-if="profile.enterprise" class="md-profile-verified">{{ profile.enterprise }}</span>
         </h1>
-        <p v-if="profile.signature" class="md-profile-signature">{{ profile.signature }}</p>
-        <p class="md-profile-stats">
-          <span><strong>{{ authorSummary.total || total }}</strong> 个本地视频</span>
-          <span v-if="profile.douyinNo">抖音号 {{ profile.douyinNo }}</span>
+        <div class="md-profile-stats">
+          <span v-if="profile.follow != null"><strong>{{ fmtCount(profile.follow) }}</strong> 关注</span>
+          <span v-if="profile.fans != null"><strong>{{ fmtCount(profile.fans) }}</strong> 粉丝</span>
+          <span v-if="profile.likes != null"><strong>{{ fmtCount(profile.likes) }}</strong> 获赞</span>
+          <span><strong>{{ authorSummary.total || total }}</strong> 本地</span>
+        </div>
+        <p v-if="profile.douyinNo || profile.ipLocation" class="md-profile-sub">
+          <span v-if="profile.douyinNo">抖音号：{{ profile.douyinNo }}</span>
+          <span v-if="profile.ipLocation">IP 属地：{{ profile.ipLocation }}</span>
         </p>
+        <p v-if="profile.signature" class="md-profile-signature">{{ profile.signature }}</p>
       </div>
 
-      <button type="button" class="md-profile-shuffle" :disabled="total === 0 && !loading" @click="startShuffle">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.9-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z" /></svg>
-        随机播放
-      </button>
+      <div class="md-profile-actions">
+        <button
+          type="button"
+          class="md-profile-action"
+          :disabled="syncing"
+          @click="onSyncProfile"
+        >
+          <svg v-if="!syncing" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
+          <span>{{ syncing ? '同步中…' : '同步资料' }}</span>
+        </button>
+        <a
+          v-if="profile.homeUrl"
+          class="md-profile-action"
+          :href="profile.homeUrl"
+          target="_blank"
+          rel="noopener"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><path d="M15 3h6v6" /><path d="M10 14 21 3" /></svg>
+          <span>主页</span>
+        </a>
+        <button type="button" class="md-profile-shuffle" :disabled="total === 0 && !loading" @click="startShuffle">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.9-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z" /></svg>
+          随机播放
+        </button>
+      </div>
     </header>
 
     <!-- 首页的头部 -->
@@ -697,6 +815,17 @@ onBeforeUnmount(() => {
           </div>
 
           <span v-if="!activeType && item.typeName" class="md-card-badge">{{ item.typeName }}</span>
+          <span v-if="item.isImagePost" class="md-card-badge md-card-image">图文</span>
+          <span v-if="item.isImagePost && item.imageCount > 1" class="md-card-album">×{{ item.imageCount }}</span>
+          <button
+            type="button"
+            class="md-card-delete"
+            :disabled="deletingId === item.id"
+            aria-label="永久删除该作品"
+            @click.stop="handleDelete(item)"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18" /><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6M14 11v6" /></svg>
+          </button>
           <div class="md-card-copy">
             <p>{{ item.title || '无标题' }}</p>
             <span v-if="!inProfile">@{{ item.author || '未知博主' }}</span>
@@ -926,8 +1055,8 @@ onBeforeUnmount(() => {
 
   .md-card-badge {
     top: 9px;
-    right: 9px;
-    left: auto;
+    left: 9px;
+    right: auto;
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 7px;
     background: rgba(6, 13, 23, 0.68);
@@ -1036,6 +1165,15 @@ onBeforeUnmount(() => {
   }
 }
 
+.md-profile-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 4px 0 0;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 12px;
+}
+
 .md-profile-account {
   max-width: 100%;
   margin-top: 8px;
@@ -1045,6 +1183,37 @@ onBeforeUnmount(() => {
   border-radius: 6px;
   background: @panel;
   font-size: 13px;
+}
+
+.md-profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.md-profile-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 16px;
+  color: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 14px;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+
+  &:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
 }
 
 .md-profile-shuffle {
@@ -1349,6 +1518,53 @@ onBeforeUnmount(() => {
   font-size: 11px;
 }
 
+.md-card-image {
+  background: rgba(30, 100, 220, 0.72);
+}
+
+.md-card-album {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 7px;
+  color: #ffffff;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  font-size: 11px;
+}
+
+.md-card-delete {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+
+  &:hover:not(:disabled) {
+    border-color: rgba(254, 44, 85, 0.7);
+    background: rgba(254, 44, 85, 0.88);
+  }
+
+  &:active:not(:disabled) {
+    transform: scale(0.92);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+}
+
 .md-card-copy {
   position: absolute;
   right: 0;
@@ -1495,11 +1711,21 @@ onBeforeUnmount(() => {
     }
   }
 
-  .standalone.profile-view .md-profile-shuffle {
+  .standalone.profile-view .md-profile-actions {
     position: absolute;
     right: 12px;
     top: 12px;
     bottom: auto;
+    gap: 6px;
+  }
+
+  .standalone.profile-view .md-profile-action {
+    padding: 5px 9px;
+    font-size: 11px;
+  }
+
+  .standalone.profile-view .md-profile-shuffle {
+    position: static;
     padding: 5px 9px;
     font-size: 10px;
   }
@@ -1591,6 +1817,11 @@ onBeforeUnmount(() => {
 
   .md-card {
     border-radius: 2px;
+  }
+
+  .md-card-delete {
+    width: 22px;
+    height: 22px;
   }
 
   .md-card-copy span {

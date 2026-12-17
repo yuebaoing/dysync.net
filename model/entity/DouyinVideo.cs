@@ -164,6 +164,14 @@ namespace dy.net.model.entity
         [SugarColumn(IsIgnore = true)]
         public string ViedoCate => (string.IsNullOrWhiteSpace(Tag1) ? "" : Tag1) + "/" + (string.IsNullOrWhiteSpace(Tag2) ? "" : Tag2);
 
+        /// <summary>是否图文作品（运行时按磁盘存活文件判定，不落库）。</summary>
+        [SugarColumn(IsIgnore = true)]
+        public bool IsImagePost { get; set; }
+
+        /// <summary>图文作品的图片数量；视频作品为 0（运行时填充，不落库）。</summary>
+        [SugarColumn(IsIgnore = true)]
+        public int ImageCount { get; set; }
+
 
         // 普通字符串字段，显式标记为 SQLite TEXT 类型
         [SugarColumn(ColumnDataType = "TEXT", Length = -1, IsNullable = true)]

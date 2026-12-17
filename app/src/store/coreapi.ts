@@ -127,10 +127,16 @@ export const useApiStore = defineStore('coreapi', () => {
 
     });
   }
+  // 磁盘与数据库双向对账（补漏统、清已删，重算看板）
+  async function ReconcileVideoStatics() {
+    return http.request<any, Response<any>>('/api/video/statics/reconcile', 'post_json', {});
+  }
   // 视频作者统计分页
-  async function VideoAuthorStatics(pageIndex: number, pageSize: number) {
+  async function VideoAuthorStatics(pageIndex: number, pageSize: number, keyword?: string) {
+    const kw = (keyword ?? '').trim();
+    const qs = kw ? `&keyword=${encodeURIComponent(kw)}` : '';
     return http.request<any, Response<any>>(
-      `/api/video/statics/authors?pageIndex=${pageIndex}&pageSize=${pageSize}`,
+      `/api/video/statics/authors?pageIndex=${pageIndex}&pageSize=${pageSize}${qs}`,
       'get'
     );
   }
@@ -195,6 +201,26 @@ export const useApiStore = defineStore('coreapi', () => {
     return http.request<any, Response<any>>(
       `/api/video/author-profile?${params.toString()}`,
       'get',
+    );
+  }
+  // 在线同步博主最新资料并回写信息.txt
+  async function SyncAuthorProfile(authorId: string, authorName: string) {
+    const params = new URLSearchParams();
+    if (authorId) params.set('authorId', authorId);
+    if (authorName) params.set('authorName', authorName);
+    return http.request<any, Response<any>>(
+      `/api/video/author-profile/sync?${params.toString()}`,
+      'post_json',
+      {},
+    );
+  }
+  // 批量同步全部博主最新资料与头像（逐个隔离异常，返回成功/失败计数）
+  async function SyncAllAuthorProfiles() {
+    return http.request<any, Response<any>>(
+      '/api/video/author-profile/sync-all',
+      'post_json',
+      {},
+      { timeout: 300000 },
     );
   }
   // 「我的抖音」：本地可播放视频的信息流
@@ -805,12 +831,15 @@ export const useApiStore = defineStore('coreapi', () => {
     apiChangePwd,
     StartJobNow,
     VideoStatics,
+    ReconcileVideoStatics,
     VideoAuthorStatics,
     VideoAuthorOptions,
     VideoPageList,
     AuthorVideoPageList,
     AuthorVideoTags,
     AuthorVideoProfile,
+    SyncAuthorProfile,
+    SyncAllAuthorProfiles,
     FeedList,
     FeedSummary,
     FeedAuthors,

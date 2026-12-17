@@ -392,8 +392,29 @@ namespace dy.net.model.response
         //[JsonProperty("risk_notice_text")]
         //public string RiskNoticeText { get; set; }
 
-        //[JsonProperty("sec_uid")]
-        //public string SecUid { get; set; }
+        [JsonProperty("sec_uid")]
+        public string SecUid { get; set; }
+
+        [JsonProperty("unique_id")]
+        public string UniqueId { get; set; }
+
+        [JsonProperty("short_id")]
+        public string ShortId { get; set; }
+
+        [JsonProperty("signature")]
+        public string Signature { get; set; }
+
+        [JsonProperty("ip_location")]
+        public string IpLocation { get; set; }
+
+        [JsonProperty("following_count")]
+        public string FollowingCount { get; set; }
+
+        [JsonProperty("follower_count")]
+        public string FollowerCount { get; set; }
+
+        [JsonProperty("total_favorited")]
+        public string TotalFavorited { get; set; }
 
         //[JsonProperty("share_info")]
         //public AuthorShareInfo ShareInfo { get; set; }
@@ -412,6 +433,29 @@ namespace dy.net.model.response
 
         [JsonProperty("uid")]
         public string Uid { get; set; }
+
+        /// <summary>目录/命名用的唯一标识：优先抖音号 unique_id/short_id，其次数字 uid，sec_uid 长串仅最后兜底。</summary>
+        public string AccountKey
+        {
+            get
+            {
+                bool Valid(string v) => !string.IsNullOrWhiteSpace(v) && v != "0";
+                if (Valid(UniqueId)) return UniqueId;
+                if (Valid(ShortId)) return ShortId;
+                if (Valid(Uid)) return Uid;
+                return SecUid;
+            }
+        }
+    }
+
+    /// <summary>作者主页接口（user/profile/other）响应：包一层 user 节点。</summary>
+    public class AuthorProfileResponse
+    {
+        [JsonProperty("status_code")]
+        public int StatusCode { get; set; }
+
+        [JsonProperty("user")]
+        public Author User { get; set; }
     }
 
     public class ImageInfo
