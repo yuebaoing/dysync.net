@@ -36,7 +36,6 @@ namespace dy.net.utils
 
         private static readonly Regex IndexSuffix = new(@"[#_]\d{1,2}$", RegexOptions.Compiled);
         private static readonly Regex AwemeIdPart = new(@"^\d{6,}$", RegexOptions.Compiled);
-        private static readonly Regex YearDir = new(@"^\d{4}$", RegexOptions.Compiled);
 
         /// <summary>一个作品在磁盘上的一组落盘文件。</summary>
         public sealed class DiskMediaGroup
@@ -73,7 +72,6 @@ namespace dy.net.utils
                 if (segments.Length < 2) continue;
 
                 var authorDir = segments[0];
-                var year = segments.Length >= 3 ? segments[1] : null;
                 var fileName = segments[^1];
 
                 var (nick, account) = SplitAuthorDir(authorDir);
@@ -85,7 +83,7 @@ namespace dy.net.utils
                     continue;
                 }
 
-                var createTime = ParseYear(year, file);
+                var createTime = ParseMediaTime(file);
 
                 var key = $"{account ?? ""}|{awemeId}";
                 if (!groups.TryGetValue(key, out var group))
@@ -208,14 +206,19 @@ namespace dy.net.utils
             return (awemeId, string.IsNullOrWhiteSpace(title) ? null : title);
         }
 
-        private static DateTime ParseYear(string yearSegment, string file)
+        /// <summary>
+        /// 解析作品发布时间：优先取落盘文件的修改时间（下载回写时通常已写入发布时间）；
+        /// 读不到则返回 <see cref="DateTime.MinValue"/> 表示时间未知。
+        /// 旧实现曾用年份目录拼元旦（new DateTime(y,1,1)），导致仅按年归档的记录全部显示为 01-01 00:00:00，故不再使用年份目录兜底。
+        /// </summary>
+        private static DateTime ParseMediaTime(string file)
         {
-            if (!string.IsNullOrEmpty(yearSegment) && YearDir.IsMatch(yearSegment)
-                && int.TryParse(yearSegment, out var y) && y is >= 1970 and <= 2100)
+            try
             {
-                return new DateTime(y, 1, 1, 0, 0, 0, DateTimeKind.Local);
+                if (File.Exists(file)) return File.GetLastWriteTime(file);
             }
-            try { return File.GetLastWriteTime(file); } catch { return DateTime.Now; }
+            catch { /* 读取失败落哨兵 */ }
+            return DateTime.MinValue;
         }
 
         /// <summary>判断扩展名是否为图片类。</summary>

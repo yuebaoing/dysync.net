@@ -1023,7 +1023,9 @@ namespace dy.net.service
                     AuthorAvatar = g.AuthorAvatarPath,
                     CookieId = g.CookieId,
                     ViedoType = g.Type,
-                    VideoTitle = g.Title ?? $"{g.AuthorNick}-{g.CreateTime:yyyy-MM-dd}",
+                    VideoTitle = g.Title ?? (g.CreateTime == DateTime.MinValue
+                        ? g.AuthorNick
+                        : $"{g.AuthorNick}-{g.CreateTime:yyyy-MM-dd}"),
                     VideoSavePath = PickPrimaryFile(g.Files),
                     SavedFiles = JsonConvert.SerializeObject(g.Files),
                     FileSize = g.TotalSize,

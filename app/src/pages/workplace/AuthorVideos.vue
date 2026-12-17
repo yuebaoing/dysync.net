@@ -265,6 +265,8 @@ function closePlayer() {
 
 function formatDate(value?: string) {
   if (!value) return '日期未知';
+  const raw = String(value).trim();
+  if (raw.startsWith('0001-01-01')) return '日期未知';
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '日期未知' : date.toLocaleDateString();
 }

@@ -578,13 +578,16 @@ const formatPathSeparator = (path: string | undefined) => {
 const formatPublishDate = (value?: string) => {
   if (!value) return '-';
 
+  const rawValue = String(value).trim();
+  // 后端时间未知哨兵（DateTime.MinValue），不展示为 0001-01-01
+  if (rawValue.startsWith('0001-01-01')) return '-';
+
   const parsed = dayjs(value);
   if (parsed.isValid()) {
     return parsed.format('YYYY-MM-DD');
   }
 
   // 兼容后端返回非标准日期字符串
-  const rawValue = String(value).trim();
   return rawValue.length >= 10 ? rawValue.slice(0, 10) : rawValue;
 };
 

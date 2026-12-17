@@ -330,6 +330,8 @@ function formatTime(seconds: number) {
 
 function formatDate(value?: string) {
   if (!value) return '';
+  const raw = String(value).trim();
+  if (raw.startsWith('0001-01-01')) return '';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
