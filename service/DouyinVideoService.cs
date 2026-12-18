@@ -1550,16 +1550,21 @@ namespace dy.net.service
             result.FakeTimeScanned = fake.Count;
             SetBackfillPhase("扫描假时间记录", 0, fake.Count);
 
-            // 作者主页侧：对假时间记录里的作者逐个解析 sec_uid（本地关注表优先，在线 profile 兜底），拉主页作品。
+            // 作者主页侧：对假时间记录里的作者逐个解析 sec_uid（本地关注表优先，作品详情 detail 反查兜底），拉主页作品。
             // 喜欢侧与关注侧作者都纳入：喜欢作品若作者恰在关注列表，本地已有 sec_uid 可直接补拉。
             var followAuthors = fake
                 .Where(v => !string.IsNullOrWhiteSpace(v.AuthorId))
-                .Select(v => new { v.CookieId, v.AuthorId })
                 .GroupBy(x => x.AuthorId)
-                .Select(g => g.First())
+                .Select(g => new
+                {
+                    CookieId = g.Select(x => x.CookieId).FirstOrDefault(c => !string.IsNullOrWhiteSpace(c)),
+                    AuthorId = g.Key,
+                    AwemeId = g.Select(x => x.AwemeId).FirstOrDefault(a => !string.IsNullOrWhiteSpace(a)),
+                })
                 .ToList();
             var unresolvedAuthors = 0;
             var authorIndex = 0;
+            var secUidCache = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var fa in followAuthors)
             {
                 // 作者之间随机退避，避免连续拉多个博主主页触发风控
@@ -1576,9 +1581,25 @@ namespace dy.net.service
                 {
                     secUid = local.SecUid;
                 }
+                else if (secUidCache.TryGetValue(fa.AuthorId, out var cached))
+                {
+                    secUid = cached;
+                }
 
-                // 实测 profile/other 对数字 uid 返回 3170（风控）、对抖音号 unique_id 返回 2（不支持），
-                // 两种形态都换不到 sec_uid；在线兜底必败，不再逐个发无效串行请求，直接计为未解析。
+                // 本地关注表无 sec_uid 时，用该作者名下一条作品详情（aweme/detail）反查 author.sec_uid。
+                // 实测 profile/other 对数字 uid 返 3170（风控）、对抖音号 unique_id 返 2（不支持），
+                // 两种形态都换不到 sec_uid；作品详情接口可按 aweme_id 返回作者节点，是当前唯一可行兜底通道。
+                if (string.IsNullOrWhiteSpace(secUid) && !string.IsNullOrWhiteSpace(fa.AwemeId))
+                {
+                    var detailAuthor = await douyinHttpClientService.GetAwemeDetailAuthorAsync(fa.AwemeId, ck.Cookies);
+                    if (detailAuthor != null && !string.IsNullOrWhiteSpace(detailAuthor.SecUid))
+                    {
+                        secUid = detailAuthor.SecUid;
+                        secUidCache[fa.AuthorId] = secUid;
+                        result.DetailResolved++;
+                    }
+                }
+
                 if (string.IsNullOrWhiteSpace(secUid))
                 {
                     unresolvedAuthors++;
@@ -1594,7 +1615,7 @@ namespace dy.net.service
             }
             if (unresolvedAuthors > 0)
             {
-                result.Messages.Add($"共 {unresolvedAuthors} 个作者未取到 sec_uid（本地无记录且在线被风控），跳过其主页作品。");
+                result.Messages.Add($"共 {unresolvedAuthors} 个作者未取到 sec_uid（本地无记录且作品详情反查为空，作品已删/私密），跳过其主页作品。");
             }
 
             var toUpdate = new List<DouyinVideo>();
