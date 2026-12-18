@@ -1,0 +1,32 @@
+using System.Collections.Generic;
+
+namespace dy.net.model.dto
+{
+    /// <summary>历史假发布时间回填结果。</summary>
+    public class BackfillTimeResultDto
+    {
+        /// <summary>本次是否为演练（dryRun，不写库、不写文件）。</summary>
+        public bool DryRun { get; set; }
+
+        /// <summary>扫描到的假时间记录数（CreateTime 落在 2026-01-01 00:00:00）。</summary>
+        public long FakeTimeScanned { get; set; }
+
+        /// <summary>从接口命中真实发布时间并完成回写的记录数。</summary>
+        public long Matched { get; set; }
+
+        /// <summary>接口未能取到真实时间、保留现状的记录数（作品已被删/清空或无权访问）。</summary>
+        public long Unmatched { get; set; }
+
+        /// <summary>已写入真实发布时间的本地文件数（图片 EXIF / 视频 mvhd / mtime，不重编码）。</summary>
+        public long FilesWritten { get; set; }
+
+        /// <summary>喜欢侧接口拉到的作品条目数。</summary>
+        public long FavoriteFetched { get; set; }
+
+        /// <summary>关注侧作者主页接口拉到的作品条目数。</summary>
+        public long PostFetched { get; set; }
+
+        /// <summary>排查/提示明细。</summary>
+        public List<string> Messages { get; set; } = new();
+    }
+}
