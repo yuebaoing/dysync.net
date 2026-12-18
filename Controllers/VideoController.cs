@@ -428,6 +428,14 @@ namespace dy.net.Controllers
             return ApiResult.Success(result);
         }
 
+        /// <summary>回填历史假发布时间：从接口取真实 create_time 回写数据库与文件元数据。dryRun=true 只演练不写。</summary>
+        [HttpPost("statics/backfill-time")]
+        public async Task<IActionResult> BackfillReleaseTime([FromQuery] bool dryRun = true)
+        {
+            var result = await douyinVideoService.BackfillReleaseTimeAsync(dryRun);
+            return ApiResult.Success(result);
+        }
+
         /// <summary>分页查询视频作者统计，按视频数量倒序。</summary>
         [HttpGet("statics/authors")]
         public async Task<IActionResult> GetAuthorStaticsAsync(
