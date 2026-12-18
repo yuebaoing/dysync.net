@@ -1406,6 +1406,157 @@ namespace dy.net.service
             };
         }
 
+        /// <summary>
+        /// 回填历史假发布时间：从喜欢/作者主页接口取作品真实 create_time，回写数据库与本地文件元数据（不重编码）。
+        /// dryRun=true 时只统计命中情况，不写库、不改文件。
+        /// </summary>
+        public async Task<BackfillTimeResultDto> BackfillReleaseTimeAsync(bool dryRun)
+        {
+            var result = new BackfillTimeResultDto { DryRun = dryRun };
+            var cookies = await douyinCookieRepository.GetAllCookiesAsync();
+            if (cookies == null || cookies.Count == 0)
+            {
+                result.Messages.Add("未配置登录 Cookie，无法拉取作品发布时间。");
+                return result;
+            }
+
+            // awemeId -> 真实发布时间（Unix 秒），跨 cookie/作者合并
+            var timeByAweme = new Dictionary<string, long>(StringComparer.Ordinal);
+
+            // 喜欢侧：分页拉当前登录账号的喜欢作品
+            foreach (var ck in cookies)
+            {
+                var fav = await FetchFavoriteTimeMapAsync(ck);
+                foreach (var kv in fav)
+                {
+                    if (!timeByAweme.ContainsKey(kv.Key)) timeByAweme[kv.Key] = kv.Value;
+                }
+                result.FavoriteFetched += fav.Count;
+            }
+
+            var all = await _dyCollectVideoRepository.GetAllAsync();
+            var fake = all.Where(v => IsFakeReleaseTime(v.CreateTime)).ToList();
+            result.FakeTimeScanned = fake.Count;
+
+            // 关注侧：对假时间记录里的作者逐个解析 sec_uid，拉主页作品
+            var followAuthors = fake
+                .Where(v => v.ViedoType == VideoTypeEnum.dy_follows && !string.IsNullOrWhiteSpace(v.AuthorId))
+                .Select(v => new { v.CookieId, v.AuthorId })
+                .GroupBy(x => x.AuthorId)
+                .Select(g => g.First())
+                .ToList();
+            foreach (var fa in followAuthors)
+            {
+                var ck = cookies.FirstOrDefault(c => c.Id == fa.CookieId) ?? cookies.First();
+                if (ck == null) continue;
+                var profile = await douyinHttpClientService.GetAuthorProfileAsync(null, fa.AuthorId, ck.Cookies);
+                var secUid = profile?.SecUid;
+                if (string.IsNullOrWhiteSpace(secUid))
+                {
+                    result.Messages.Add($"作者 {fa.AuthorId} 未取到 sec_uid，跳过其主页作品。");
+                    continue;
+                }
+                var post = await FetchPostTimeMapAsync(secUid, ck.Cookies);
+                foreach (var kv in post)
+                {
+                    if (!timeByAweme.ContainsKey(kv.Key)) timeByAweme[kv.Key] = kv.Value;
+                }
+                result.PostFetched += post.Count;
+            }
+
+            var toUpdate = new List<DouyinVideo>();
+            foreach (var v in fake)
+            {
+                if (string.IsNullOrWhiteSpace(v.AwemeId)
+                    || !timeByAweme.TryGetValue(v.AwemeId, out var ts) || ts <= 0)
+                {
+                    result.Unmatched++;
+                    continue;
+                }
+
+                result.Matched++;
+                if (dryRun) continue;
+
+                v.CreateTime = DateTimeUtil.Convert10BitTimestamp(ts);
+                var files = AliveFiles(v);
+                result.FilesWritten += MediaTimeWriter.Apply(files, ts);
+                toUpdate.Add(v);
+            }
+
+            if (!dryRun && toUpdate.Count > 0)
+            {
+                await _dyCollectVideoRepository.UpdateRangeAsync(toUpdate);
+                result.Messages.Add($"已回写 {toUpdate.Count} 条记录的发布时间。");
+            }
+            else if (dryRun)
+            {
+                result.Messages.Add("演练模式（dryRun）：未写库、未改文件。");
+            }
+
+            return result;
+        }
+
+        /// <summary>分页拉喜欢作品，返回 awemeId -> create_time（秒）。</summary>
+        private async Task<Dictionary<string, long>> FetchFavoriteTimeMapAsync(DouyinCookie ck)
+        {
+            var map = new Dictionary<string, long>(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(ck.SecUserId) || string.IsNullOrWhiteSpace(ck.Cookies)) return map;
+
+            string cursor = "0";
+            const string count = "18";
+            int guard = 300;
+            while (guard-- > 0)
+            {
+                var data = await douyinHttpClientService.SyncFavoriteVideos(count, cursor, ck.SecUserId, ck.Cookies);
+                if (data?.AwemeList == null) break;
+
+                foreach (var a in data.AwemeList)
+                {
+                    if (a.CreateTime > 0 && !string.IsNullOrWhiteSpace(a.AwemeId) && !map.ContainsKey(a.AwemeId))
+                        map[a.AwemeId] = a.CreateTime;
+                }
+
+                if (data.HasMore != 1) break;
+                var next = data.Cursor ?? data.MaxCursor ?? "0";
+                if (string.IsNullOrWhiteSpace(next) || next == cursor) break;
+                cursor = next;
+            }
+            return map;
+        }
+
+        /// <summary>分页拉某作者主页作品，返回 awemeId -> create_time（秒）。</summary>
+        private async Task<Dictionary<string, long>> FetchPostTimeMapAsync(string secUid, string cookie)
+        {
+            var map = new Dictionary<string, long>(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(secUid) || string.IsNullOrWhiteSpace(cookie)) return map;
+
+            string cursor = "0";
+            const string count = "18";
+            int guard = 300;
+            while (guard-- > 0)
+            {
+                var data = await douyinHttpClientService.SyncUpderPostVideos(count, cursor, secUid, cookie);
+                if (data?.AwemeList == null) break;
+
+                foreach (var a in data.AwemeList)
+                {
+                    if (a.CreateTime > 0 && !string.IsNullOrWhiteSpace(a.AwemeId) && !map.ContainsKey(a.AwemeId))
+                        map[a.AwemeId] = a.CreateTime;
+                }
+
+                if (data.HasMore != 1) break;
+                var next = data.Cursor ?? data.MaxCursor ?? "0";
+                if (string.IsNullOrWhiteSpace(next) || next == cursor) break;
+                cursor = next;
+            }
+            return map;
+        }
+
+        /// <summary>判定是否为早期遗留的假发布时间（2026-01-01 00:00:00）。</summary>
+        private static bool IsFakeReleaseTime(DateTime t)
+            => t.Year == 2026 && t.Month == 1 && t.Day == 1
+               && t.Hour == 0 && t.Minute == 0 && t.Second == 0;
+
         internal static async Task<T> WithVideoMutationLockAsync<T>(Func<Task<T>> action)
         {
             await VideoMutationLock.WaitAsync();
