@@ -11,6 +11,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace dy.net.service
 {
@@ -24,8 +26,13 @@ namespace dy.net.service
         private readonly DouyinVideoStatisticsService videoStatisticsService;
         private readonly DouyinHttpClientService douyinHttpClientService;
         private readonly DouyinFollowService douyinFollowService;
+        private readonly IServiceProvider serviceProvider;
         private static readonly SemaphoreSlim VideoMutationLock = new(1, 1);
         private static readonly Random _random = new();
+
+        // 回填为后台长任务：进度用静态状态跨请求共享，前端轮询读取。
+        private static readonly object BackfillLock = new();
+        private static BackfillProgressDto _backfillState = new();
 
         /// <summary>
         /// 串行请求之间的随机退避，避免短时间连续打接口触发风控（3170/参数无效）。
@@ -40,7 +47,8 @@ namespace dy.net.service
             ISqlSugarClient sqlSugarClient,
             DouyinVideoStatisticsService videoStatisticsService,
             DouyinHttpClientService douyinHttpClientService,
-            DouyinFollowService douyinFollowService)
+            DouyinFollowService douyinFollowService,
+            IServiceProvider serviceProvider)
         {
             _dyCollectVideoRepository = dyCollectVideoRepository;
             this.douyinCookieRepository = douyinCookieRepository;
@@ -48,6 +56,7 @@ namespace dy.net.service
             this.videoStatisticsService = videoStatisticsService;
             this.douyinHttpClientService = douyinHttpClientService;
             this.douyinFollowService = douyinFollowService;
+            this.serviceProvider = serviceProvider;
         }
 
 
@@ -1421,12 +1430,100 @@ namespace dy.net.service
         }
 
         /// <summary>
+        /// 启动回填后台任务；若已有任务在运行则拒绝。立即返回，不阻塞当前请求。
+        /// </summary>
+        public Task<(bool Started, string Message, BackfillProgressDto Progress)> StartBackfillAsync(bool dryRun)
+        {
+            lock (BackfillLock)
+            {
+                if (_backfillState.Running)
+                {
+                    return Task.FromResult((false, "回填任务正在进行中，请等待完成。", SnapshotBackfill()));
+                }
+                _backfillState = new BackfillProgressDto
+                {
+                    Running = true,
+                    DryRun = dryRun,
+                    Phase = "初始化",
+                    StartedAt = DateTime.Now,
+                };
+            }
+            // 后台执行：在新 DI 作用域内取服务，避免持有已释放的请求 scope。
+            _ = Task.Run(async () => await RunBackfillInBackgroundAsync(dryRun));
+            return Task.FromResult((true, "回填任务已开始。", SnapshotBackfill()));
+        }
+
+        /// <summary>读取当前回填进度快照。</summary>
+        public BackfillProgressDto GetBackfillProgress() => SnapshotBackfill();
+
+        private static BackfillProgressDto SnapshotBackfill()
+        {
+            lock (BackfillLock)
+            {
+                return new BackfillProgressDto
+                {
+                    Running = _backfillState.Running,
+                    DryRun = _backfillState.DryRun,
+                    Phase = _backfillState.Phase,
+                    Done = _backfillState.Done,
+                    Total = _backfillState.Total,
+                    Message = _backfillState.Message,
+                    Result = _backfillState.Result,
+                    Error = _backfillState.Error,
+                    StartedAt = _backfillState.StartedAt,
+                    FinishedAt = _backfillState.FinishedAt,
+                };
+            }
+        }
+
+        private static void SetBackfillPhase(string phase, int? done = null, int? total = null, string message = null)
+        {
+            lock (BackfillLock)
+            {
+                _backfillState.Phase = phase;
+                if (done.HasValue) _backfillState.Done = done.Value;
+                if (total.HasValue) _backfillState.Total = total.Value;
+                if (message != null) _backfillState.Message = message;
+            }
+        }
+
+        private async Task RunBackfillInBackgroundAsync(bool dryRun)
+        {
+            try
+            {
+                using var scope = serviceProvider.CreateScope();
+                var svc = scope.ServiceProvider.GetRequiredService<DouyinVideoService>();
+                var result = await svc.BackfillReleaseTimeAsync(dryRun);
+                lock (BackfillLock)
+                {
+                    _backfillState.Running = false;
+                    _backfillState.Phase = "已完成";
+                    _backfillState.Result = result;
+                    _backfillState.FinishedAt = DateTime.Now;
+                    _backfillState.Message = result.Messages?.LastOrDefault();
+                }
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Error(ex, "后台回填任务失败");
+                lock (BackfillLock)
+                {
+                    _backfillState.Running = false;
+                    _backfillState.Phase = "失败";
+                    _backfillState.Error = ex.Message;
+                    _backfillState.FinishedAt = DateTime.Now;
+                }
+            }
+        }
+
+        /// <summary>
         /// 回填历史假发布时间：从喜欢/作者主页接口取作品真实 create_time，回写数据库与本地文件元数据（不重编码）。
         /// dryRun=true 时只统计命中情况，不写库、不改文件。
         /// </summary>
         public async Task<BackfillTimeResultDto> BackfillReleaseTimeAsync(bool dryRun)
         {
             var result = new BackfillTimeResultDto { DryRun = dryRun };
+            SetBackfillPhase("拉取登录账号喜欢作品", 0, 0);
             var cookies = await douyinCookieRepository.GetAllCookiesAsync();
             if (cookies == null || cookies.Count == 0)
             {
@@ -1451,6 +1548,7 @@ namespace dy.net.service
             var all = await _dyCollectVideoRepository.GetAllAsync();
             var fake = all.Where(v => IsFakeReleaseTime(v.CreateTime)).ToList();
             result.FakeTimeScanned = fake.Count;
+            SetBackfillPhase("扫描假时间记录", 0, fake.Count);
 
             // 作者主页侧：对假时间记录里的作者逐个解析 sec_uid（本地关注表优先，在线 profile 兜底），拉主页作品。
             // 喜欢侧与关注侧作者都纳入：喜欢作品若作者恰在关注列表，本地已有 sec_uid 可直接补拉。
@@ -1467,6 +1565,7 @@ namespace dy.net.service
                 // 作者之间随机退避，避免连续拉多个博主主页触发风控
                 if (authorIndex > 0) await DelayBetweenRequestsAsync(1, 3);
                 authorIndex++;
+                SetBackfillPhase("补拉作者主页作品", authorIndex, followAuthors.Count);
 
                 var ck = cookies.FirstOrDefault(c => c.Id == fa.CookieId) ?? cookies.First();
                 if (ck == null) continue;
@@ -1499,8 +1598,12 @@ namespace dy.net.service
             }
 
             var toUpdate = new List<DouyinVideo>();
+            var writeIndex = 0;
+            SetBackfillPhase("回写发布时间与文件元数据", 0, fake.Count);
             foreach (var v in fake)
             {
+                writeIndex++;
+                SetBackfillPhase("回写发布时间与文件元数据", writeIndex, fake.Count);
                 // 1) 接口命中真实发布时间
                 if (!string.IsNullOrWhiteSpace(v.AwemeId)
                     && timeByAweme.TryGetValue(v.AwemeId, out var ts) && ts > 0)
