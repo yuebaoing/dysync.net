@@ -14,8 +14,11 @@ namespace dy.net.model.dto
         /// <summary>从接口命中真实发布时间并完成回写的记录数。</summary>
         public long Matched { get; set; }
 
-        /// <summary>接口未能取到真实时间、保留现状的记录数（作品已被删/清空或无权访问）。</summary>
+        /// <summary>接口未能取到真实时间、保留现状的记录数（作品已被删/清空或无权访问，且本地无存活文件可兜底）。</summary>
         public long Unmatched { get; set; }
+
+        /// <summary>接口未命中、以本地文件 mtime（落盘时间）兜底回写发布时间的记录数。</summary>
+        public long MtimeBackfilled { get; set; }
 
         /// <summary>已写入真实发布时间的本地文件数（图片 EXIF / 视频 mvhd / mtime，不重编码）。</summary>
         public long FilesWritten { get; set; }
