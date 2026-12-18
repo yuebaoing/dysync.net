@@ -2011,6 +2011,12 @@ namespace dy.net.service
                 foreach (var f in ParseSavedFiles(v)) AddReferenced(f, referenced);
             }
 
+            // favorite/uper 等同源双挂载：同一物理文件磁盘只 Move 一次，DB 两种前缀都要回写。
+            var aliases = StorageAliasMap.FromProc();
+            var renamedCanonical = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var referencedCanonical = new HashSet<string>(
+                referenced.Select(p => aliases.ToCanonical(p)), StringComparer.OrdinalIgnoreCase);
+
             // 1) DB 记录关联文件
             SetFixExtPhase("修复数据库关联文件", 0, all.Count);
             var pending = new List<DouyinVideo>();
@@ -2027,47 +2033,67 @@ namespace dy.net.service
 
                 foreach (var src in recordPaths)
                 {
-                    if (string.IsNullOrWhiteSpace(src)) continue;
-                    string dest = null;
-                    if (MediaFormatDetector.HasNoExtension(src) && File.Exists(src))
+                    if (string.IsNullOrWhiteSpace(src))
                     {
-                        result.DbScanned++;
+                        newPaths.Add(src);
+                        continue;
+                    }
+
+                    string dest = null;
+                    var canonicalOld = aliases.ToCanonical(src);
+
+                    // 同一物理文件的另一挂载前缀已在本轮改名/规划：直接映射回本前缀的新路径，不再重复 Move。
+                    if (renamedCanonical.TryGetValue(canonicalOld, out var cachedCanonicalNew))
+                    {
+                        dest = aliases.RestorePrefix(cachedCanonicalNew, src);
+                        result.DbRenamed++;
+                        recordChanged = true;
+                    }
+                    else if (File.Exists(src) && !MediaExtensionRepair.HasRecognizedMediaExtension(src))
+                    {
                         var ext = MediaFormatDetector.DetectExt(src);
                         if (ext == null)
                         {
-                            result.UnknownSkipped++;
+                            // 仅“空扩展名 / 标题句点伪扩展名”且魔数无法识别时计未知；txt/db/json 等附属文件静默跳过。
+                            if (MediaExtensionRepair.LooksLikeBrokenExtension(src))
+                            {
+                                result.DbScanned++;
+                                result.UnknownSkipped++;
+                            }
                         }
                         else
                         {
-                            dest = PlanRenameTarget(src, ext, result);
-                            if (dest != null)
+                            result.DbScanned++;
+                            var target = PlanRenameTarget(src, ext, result);
+                            if (target != null)
                             {
+                                var moved = true;
                                 if (!dryRun)
                                 {
-                                    try { File.Move(src, dest); }
+                                    try { File.Move(src, target); }
                                     catch (Exception ex)
                                     {
                                         Log.Error(ex, "补后缀改名失败: {Src}", src);
-                                        dest = null;
+                                        moved = false;
                                     }
+                                }
+
+                                if (moved)
+                                {
+                                    renamedCanonical[canonicalOld] = aliases.ToCanonical(target);
+                                    dest = target;
+                                    result.DbRenamed++;
+                                    recordChanged = true;
                                 }
                             }
                         }
                     }
 
-                    if (dest != null)
-                    {
-                        result.DbRenamed++;
-                        newPaths.Add(dest);
-                        recordChanged = true;
-                    }
-                    else
-                    {
-                        newPaths.Add(src);
-                    }
+                    newPaths.Add(dest ?? src);
                 }
 
-                if (recordChanged)
+                // 演练模式只统计预估，不修改实体、不入分批落库队列，避免满批次时误写数据库。
+                if (!dryRun && recordChanged)
                 {
                     var distinct = newPaths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(comparer).ToList();
                     v.VideoSavePath = PickPrimaryFile(distinct);
@@ -2092,8 +2118,12 @@ namespace dy.net.service
             {
                 foreach (var f in EnumerateMediaFiles(root))
                 {
-                    if (MediaFormatDetector.HasNoExtension(f) && !referenced.Contains(f))
+                    // 魔数可识别为媒体、且按同源别名归一后仍无 DB 引用，才作为孤儿补后缀。
+                    if (MediaExtensionRepair.TryDetectRepairExt(f, out _)
+                        && !referencedCanonical.Contains(aliases.ToCanonical(f)))
+                    {
                         orphanPaths.Add(f);
+                    }
                 }
             }
             SetFixExtPhase("修复磁盘孤儿文件", 0, orphanPaths.Count);
@@ -2154,20 +2184,12 @@ namespace dy.net.service
             }
         }
 
-        /// <summary>规划补全后的目标路径；同名已存在则依次加序号，仍冲突返回 null（不计入改名）。</summary>
+        /// <summary>规划补全后的目标路径（追加真实后缀、保留标题中的句点段）；同名冲突依次加序号，仍冲突返回 null。</summary>
         private static string PlanRenameTarget(string src, string ext, FixExtResultDto result)
         {
-            var dir = Path.GetDirectoryName(src);
-            var stem = Path.GetFileNameWithoutExtension(src);
-            var candidate = Path.Combine(dir, $"{stem}.{ext}");
-            if (!File.Exists(candidate)) return candidate;
-            for (var i = 1; i < 100; i++)
-            {
-                var c = Path.Combine(dir, $"{stem}-{i}.{ext}");
-                if (!File.Exists(c)) return c;
-            }
-            result.ConflictSkipped++;
-            return null;
+            var target = MediaExtensionRepair.ResolveAvailableTarget(src, ext);
+            if (target == null) result.ConflictSkipped++;
+            return target;
         }
 
         private static void AddReferenced(string path, HashSet<string> set)
