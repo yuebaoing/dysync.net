@@ -1459,12 +1459,8 @@ namespace dy.net.service
                     secUid = local.SecUid;
                 }
 
-                if (string.IsNullOrWhiteSpace(secUid))
-                {
-                    var profile = await douyinHttpClientService.GetAuthorProfileAsync(null, fa.AuthorId, ck.Cookies);
-                    secUid = profile?.SecUid;
-                }
-
+                // 实测 profile/other 对数字 uid 返回 3170（风控）、对抖音号 unique_id 返回 2（不支持），
+                // 两种形态都换不到 sec_uid；在线兜底必败，不再逐个发无效串行请求，直接计为未解析。
                 if (string.IsNullOrWhiteSpace(secUid))
                 {
                     unresolvedAuthors++;
