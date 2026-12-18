@@ -1693,7 +1693,10 @@ namespace dy.net.service
                 result.Messages.Add($"共 {unresolvedAuthors} 个作者未取到 sec_uid（本地无记录且作品详情反查为空，作品已删/私密），跳过其主页作品。");
             }
 
-            var toUpdate = new List<DouyinVideo>();
+            // 分批即时落库：不再攒到整轮结束一次性写库，避免长任务期间记录列表一直显示假时间。
+            // 每批达到阈值立即写库并清空缓冲，循环结束再 flush 剩余。
+            var pending = new List<DouyinVideo>();
+            var persisted = 0;
             var writeIndex = 0;
             SetBackfillPhase("回写发布时间与文件元数据", 0, fake.Count);
             foreach (var v in fake)
@@ -1711,7 +1714,11 @@ namespace dy.net.service
                     var files = AliveFiles(v);
                     result.FilesWritten += MediaTimeWriter.Apply(files, ts);
                     result.FilesMoved += RelocateFilesByYear(v, v.CreateTime);
-                    toUpdate.Add(v);
+                    pending.Add(v);
+                    if (pending.Count >= BackfillFlushBatch)
+                    {
+                        persisted += await FlushBackfillPendingAsync(pending, result);
+                    }
                     continue;
                 }
 
@@ -1724,7 +1731,11 @@ namespace dy.net.service
 
                     v.CreateTime = DateTimeUtil.Convert10BitTimestamp(mtime.Value);
                     result.FilesMoved += RelocateFilesByYear(v, v.CreateTime);
-                    toUpdate.Add(v);
+                    pending.Add(v);
+                    if (pending.Count >= BackfillFlushBatch)
+                    {
+                        persisted += await FlushBackfillPendingAsync(pending, result);
+                    }
                     continue;
                 }
 
@@ -1732,17 +1743,46 @@ namespace dy.net.service
                 result.Unmatched++;
             }
 
-            if (!dryRun && toUpdate.Count > 0)
+            if (!dryRun && pending.Count > 0)
             {
-                await _dyCollectVideoRepository.UpdateRangeAsync(toUpdate);
-                result.Messages.Add($"已回写 {toUpdate.Count} 条记录的发布时间，按年份归档文件 {result.FilesMoved} 个。");
+                persisted += await FlushBackfillPendingAsync(pending, result);
             }
-            else if (dryRun)
+
+            if (!dryRun)
+            {
+                result.Messages.Add($"已回写 {persisted} 条记录的发布时间，按年份归档文件 {result.FilesMoved} 个。");
+            }
+            else
             {
                 result.Messages.Add($"演练模式（dryRun）：未写库、未改文件。命中 {result.Matched}，mtime 兜底 {result.MtimeBackfilled}，保留现状 {result.Unmatched}。");
             }
 
             return result;
+        }
+
+        /// <summary>回填分批落库阈值：达到该条数即写库一次，兼顾中途可见性与 DB 往返次数。</summary>
+        private const int BackfillFlushBatch = 20;
+
+        /// <summary>把待更新记录批量写库，返回成功落库条数；失败记日志并清空缓冲，避免单批卡住整轮。</summary>
+        private async Task<int> FlushBackfillPendingAsync(List<DouyinVideo> pending, BackfillTimeResultDto result)
+        {
+            if (pending.Count == 0) return 0;
+            var count = pending.Count;
+            try
+            {
+                await _dyCollectVideoRepository.UpdateRangeAsync(pending);
+                return count;
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Error(ex, "回填：分批落库失败 {Count} 条", count);
+                result.Messages.Add($"分批落库失败 {count} 条，详见日志。");
+                return 0;
+            }
+            finally
+            {
+                pending.Clear();
+            }
         }
 
         /// <summary>分页拉喜欢作品，返回 awemeId -> create_time（秒）。</summary>
