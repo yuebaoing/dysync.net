@@ -26,6 +26,7 @@ namespace dy.net.service
         private readonly DouyinVideoStatisticsService videoStatisticsService;
         private readonly DouyinHttpClientService douyinHttpClientService;
         private readonly DouyinFollowService douyinFollowService;
+        private readonly DouyinCommonService douyinCommonService;
         private readonly IServiceProvider serviceProvider;
 
         // 根容器（应用级单例，Program 启动时挂载）。后台长任务必须从根容器新建 scope，
@@ -53,6 +54,7 @@ namespace dy.net.service
             DouyinVideoStatisticsService videoStatisticsService,
             DouyinHttpClientService douyinHttpClientService,
             DouyinFollowService douyinFollowService,
+            DouyinCommonService douyinCommonService,
             IServiceProvider serviceProvider)
         {
             _dyCollectVideoRepository = dyCollectVideoRepository;
@@ -61,6 +63,7 @@ namespace dy.net.service
             this.videoStatisticsService = videoStatisticsService;
             this.douyinHttpClientService = douyinHttpClientService;
             this.douyinFollowService = douyinFollowService;
+            this.douyinCommonService = douyinCommonService;
             this.serviceProvider = serviceProvider;
         }
 
@@ -1884,6 +1887,400 @@ namespace dy.net.service
                 VideoMutationLock.Release();
             }
         }
+
+        #region 无后缀文件补扩展名（存量修复）
+
+        // 补后缀为后台长任务：进度用静态状态跨请求共享，前端轮询读取。
+        private static readonly object FixExtLock = new();
+        private static FixExtProgressDto _fixExtState = new();
+        private const int FixExtFlushBatch = 20;
+
+        /// <summary>启动补后缀后台任务（dryRun=true 只演练，不改名、不写库）。</summary>
+        public Task<(bool Started, string Message, FixExtProgressDto Progress)> StartFixExtAsync(bool dryRun)
+        {
+            lock (FixExtLock)
+            {
+                if (_fixExtState.Running)
+                {
+                    return Task.FromResult((false, "修复无后缀任务正在进行中，请等待完成。", SnapshotFixExt()));
+                }
+                _fixExtState = new FixExtProgressDto
+                {
+                    Running = true,
+                    DryRun = dryRun,
+                    Phase = "初始化",
+                    StartedAt = DateTime.Now,
+                };
+            }
+            _ = Task.Run(async () => await RunFixExtInBackgroundAsync(dryRun));
+            return Task.FromResult((true, "修复无后缀任务已开始。", SnapshotFixExt()));
+        }
+
+        /// <summary>读取当前补后缀进度快照。</summary>
+        public FixExtProgressDto GetFixExtProgress() => SnapshotFixExt();
+
+        private static FixExtProgressDto SnapshotFixExt()
+        {
+            lock (FixExtLock)
+            {
+                return new FixExtProgressDto
+                {
+                    Running = _fixExtState.Running,
+                    DryRun = _fixExtState.DryRun,
+                    Phase = _fixExtState.Phase,
+                    Done = _fixExtState.Done,
+                    Total = _fixExtState.Total,
+                    Message = _fixExtState.Message,
+                    Result = _fixExtState.Result,
+                    Error = _fixExtState.Error,
+                    StartedAt = _fixExtState.StartedAt,
+                    FinishedAt = _fixExtState.FinishedAt,
+                };
+            }
+        }
+
+        private static void SetFixExtPhase(string phase, int? done = null, int? total = null, string message = null)
+        {
+            lock (FixExtLock)
+            {
+                _fixExtState.Phase = phase;
+                if (done.HasValue) _fixExtState.Done = done.Value;
+                if (total.HasValue) _fixExtState.Total = total.Value;
+                if (message != null) _fixExtState.Message = message;
+            }
+        }
+
+        private async Task RunFixExtInBackgroundAsync(bool dryRun)
+        {
+            try
+            {
+                var root = RootServices ?? serviceProvider;
+                using var scope = root.CreateScope();
+                var svc = scope.ServiceProvider.GetRequiredService<DouyinVideoService>();
+                var result = await svc.FixMissingExtensionsAsync(dryRun);
+                lock (FixExtLock)
+                {
+                    _fixExtState.Running = false;
+                    _fixExtState.Phase = "已完成";
+                    _fixExtState.Result = result;
+                    _fixExtState.FinishedAt = DateTime.Now;
+                    _fixExtState.Message = result.Messages?.LastOrDefault();
+                }
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Error(ex, "后台补后缀任务失败");
+                lock (FixExtLock)
+                {
+                    _fixExtState.Running = false;
+                    _fixExtState.Phase = "失败";
+                    _fixExtState.Error = ex.Message;
+                    _fixExtState.FinishedAt = DateTime.Now;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 存量无后缀文件补扩展名：按文件头魔数判定真实格式，磁盘改名（冲突加序号、不覆盖、不改内容），
+        /// DB 关联记录同步更新 VideoSavePath/SavedFiles；DB 无记录的孤儿文件只补磁盘后缀、不建记录。
+        /// dryRun=true 时只统计预估，不改文件、不写库。
+        /// </summary>
+        public async Task<FixExtResultDto> FixMissingExtensionsAsync(bool dryRun)
+        {
+            var result = new FixExtResultDto { DryRun = dryRun };
+            var comparer = StringComparer.OrdinalIgnoreCase;
+
+            // 正式回写前先备份本地 SQLite；备份失败则中止，避免无备份改库。
+            if (!dryRun)
+            {
+                if (!TryBackupDatabase(result))
+                {
+                    result.Messages.Add("数据库备份未完成，已中止正式修复，未改动任何文件。请先确认备份可用后重试。");
+                    return result;
+                }
+            }
+
+            SetFixExtPhase("扫描数据库记录", 0, 0);
+            var all = await _dyCollectVideoRepository.GetAllAsync();
+
+            // DB 已登记路径集合（容器视角路径），用于孤儿判定。
+            var referenced = new HashSet<string>(comparer);
+            foreach (var v in all)
+            {
+                AddReferenced(v.VideoSavePath, referenced);
+                foreach (var f in ParseSavedFiles(v)) AddReferenced(f, referenced);
+            }
+
+            // 1) DB 记录关联文件
+            SetFixExtPhase("修复数据库关联文件", 0, all.Count);
+            var pending = new List<DouyinVideo>();
+            for (var i = 0; i < all.Count; i++)
+            {
+                var v = all[i];
+                SetFixExtPhase("修复数据库关联文件", i + 1, all.Count);
+
+                var recordChanged = false;
+                var newPaths = new List<string>();
+                var recordPaths = new List<string>();
+                if (!string.IsNullOrWhiteSpace(v.VideoSavePath)) recordPaths.Add(v.VideoSavePath);
+                recordPaths.AddRange(ParseSavedFiles(v));
+
+                foreach (var src in recordPaths)
+                {
+                    if (string.IsNullOrWhiteSpace(src)) continue;
+                    string dest = null;
+                    if (MediaFormatDetector.HasNoExtension(src) && File.Exists(src))
+                    {
+                        result.DbScanned++;
+                        var ext = MediaFormatDetector.DetectExt(src);
+                        if (ext == null)
+                        {
+                            result.UnknownSkipped++;
+                        }
+                        else
+                        {
+                            dest = PlanRenameTarget(src, ext, result);
+                            if (dest != null)
+                            {
+                                if (!dryRun)
+                                {
+                                    try { File.Move(src, dest); }
+                                    catch (Exception ex)
+                                    {
+                                        Log.Error(ex, "补后缀改名失败: {Src}", src);
+                                        dest = null;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (dest != null)
+                    {
+                        result.DbRenamed++;
+                        newPaths.Add(dest);
+                        recordChanged = true;
+                    }
+                    else
+                    {
+                        newPaths.Add(src);
+                    }
+                }
+
+                if (recordChanged)
+                {
+                    var distinct = newPaths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(comparer).ToList();
+                    v.VideoSavePath = PickPrimaryFile(distinct);
+                    v.SavedFiles = JsonConvert.SerializeObject(distinct);
+                    pending.Add(v);
+                    if (pending.Count >= FixExtFlushBatch)
+                    {
+                        await FlushFixExtPendingAsync(pending, result);
+                    }
+                }
+            }
+            if (!dryRun && pending.Count > 0)
+            {
+                await FlushFixExtPendingAsync(pending, result);
+            }
+
+            // 2) 磁盘孤儿文件（DB 未登记）
+            SetFixExtPhase("扫描磁盘孤儿文件", 0, 0);
+            var roots = await CollectStorageRootsAsync();
+            var orphanPaths = new List<string>();
+            foreach (var root in roots)
+            {
+                foreach (var f in EnumerateMediaFiles(root))
+                {
+                    if (MediaFormatDetector.HasNoExtension(f) && !referenced.Contains(f))
+                        orphanPaths.Add(f);
+                }
+            }
+            SetFixExtPhase("修复磁盘孤儿文件", 0, orphanPaths.Count);
+            for (var i = 0; i < orphanPaths.Count; i++)
+            {
+                var src = orphanPaths[i];
+                SetFixExtPhase("修复磁盘孤儿文件", i + 1, orphanPaths.Count);
+                var ext = MediaFormatDetector.DetectExt(src);
+                if (ext == null)
+                {
+                    result.UnknownSkipped++;
+                    continue;
+                }
+                var dest = PlanRenameTarget(src, ext, result);
+                if (dest == null) continue;
+                if (!dryRun)
+                {
+                    try { File.Move(src, dest); }
+                    catch (Exception ex)
+                    {
+                        Log.Error(ex, "孤儿补后缀改名失败: {Src}", src);
+                        continue;
+                    }
+                }
+                result.OrphanRenamed++;
+            }
+
+            if (dryRun)
+            {
+                result.Messages.Add($"演练模式（未改文件、未写库）：DB 关联扫描 {result.DbScanned}，可补全 DB 关联 {result.DbRenamed}、孤儿 {result.OrphanRenamed}，无法识别 {result.UnknownSkipped}，冲突跳过 {result.ConflictSkipped}。");
+            }
+            else
+            {
+                result.Messages.Add($"已补全 DB 关联 {result.DbRenamed}、孤儿 {result.OrphanRenamed}；无法识别 {result.UnknownSkipped}，冲突跳过 {result.ConflictSkipped}；更新记录 {result.RecordsUpdated}。");
+            }
+            return result;
+        }
+
+        private async Task<int> FlushFixExtPendingAsync(List<DouyinVideo> pending, FixExtResultDto result)
+        {
+            if (pending.Count == 0) return 0;
+            var count = pending.Count;
+            try
+            {
+                await _dyCollectVideoRepository.UpdateRangeAsync(pending);
+                result.RecordsUpdated += count;
+                return count;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "补后缀：分批落库失败 {Count} 条", count);
+                result.Messages.Add($"分批落库失败 {count} 条，详见日志。");
+                return 0;
+            }
+            finally
+            {
+                pending.Clear();
+            }
+        }
+
+        /// <summary>规划补全后的目标路径；同名已存在则依次加序号，仍冲突返回 null（不计入改名）。</summary>
+        private static string PlanRenameTarget(string src, string ext, FixExtResultDto result)
+        {
+            var dir = Path.GetDirectoryName(src);
+            var stem = Path.GetFileNameWithoutExtension(src);
+            var candidate = Path.Combine(dir, $"{stem}.{ext}");
+            if (!File.Exists(candidate)) return candidate;
+            for (var i = 1; i < 100; i++)
+            {
+                var c = Path.Combine(dir, $"{stem}-{i}.{ext}");
+                if (!File.Exists(c)) return c;
+            }
+            result.ConflictSkipped++;
+            return null;
+        }
+
+        private static void AddReferenced(string path, HashSet<string> set)
+        {
+            if (!string.IsNullOrWhiteSpace(path)) set.Add(path.Trim());
+        }
+
+        private async Task<List<string>> CollectStorageRootsAsync()
+        {
+            var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var cookies = await douyinCookieRepository.GetAllCookiesAsync();
+                if (cookies != null)
+                {
+                    foreach (var ck in cookies)
+                    {
+                        AddRoot(ck.SavePath, roots);
+                        AddRoot(ck.FavSavePath, roots);
+                        AddRoot(ck.UpSavePath, roots);
+                        AddRoot(ck.MixPath, roots);
+                        AddRoot(ck.SeriesPath, roots);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "补后缀：读取 cookie 保存路径失败");
+            }
+
+            try
+            {
+                var conf = douyinCommonService.GetConfig();
+                if (conf != null && !string.IsNullOrWhiteSpace(conf.StorageExpansionRoots))
+                {
+                    try
+                    {
+                        var exts = JsonConvert.DeserializeObject<List<string>>(conf.StorageExpansionRoots ?? "[]") ?? new List<string>();
+                        foreach (var e in exts) AddRoot(e, roots);
+                    }
+                    catch { /* 扩展根 JSON 解析失败忽略 */ }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "补后缀：读取扩展存储根失败");
+            }
+
+            return roots.Where(r => Directory.Exists(r)).ToList();
+        }
+
+        private static void AddRoot(string path, HashSet<string> roots)
+        {
+            if (!string.IsNullOrWhiteSpace(path)) roots.Add(path.Trim());
+        }
+
+        /// <summary>递归枚举目录下所有文件，跳过群晖 @eaDir 索引元数据目录。</summary>
+        private static IEnumerable<string> EnumerateMediaFiles(string root)
+        {
+            var dirs = new Stack<string>();
+            dirs.Push(root);
+            while (dirs.Count > 0)
+            {
+                var dir = dirs.Pop();
+                string[] files;
+                string[] subDirs;
+                try
+                {
+                    files = Directory.GetFiles(dir);
+                    subDirs = Directory.GetDirectories(dir);
+                }
+                catch
+                {
+                    continue;
+                }
+                foreach (var f in files) yield return f;
+                foreach (var d in subDirs)
+                {
+                    if (string.Equals(Path.GetFileName(d), "@eaDir", StringComparison.OrdinalIgnoreCase)) continue;
+                    dirs.Push(d);
+                }
+            }
+        }
+
+        /// <summary>正式回写前备份本地 SQLite 文件；远程数据库无本地文件时返回 false 并提示。</summary>
+        private bool TryBackupDatabase(FixExtResultDto result)
+        {
+            try
+            {
+                var conn = sqlSugarClient.Ado.Connection;
+                // IDbConnection 未暴露 DataSource，底层 SQLiteConnection 通过反射取数据源文件路径
+                var srcPath = conn?.GetType().GetProperty("DataSource")?.GetValue(conn) as string;
+                if (string.IsNullOrWhiteSpace(srcPath) || !File.Exists(srcPath))
+                {
+                    result.Messages.Add("未检测到本地 SQLite 文件（可能为远程数据库），跳过文件级备份，请在数据库侧自行备份。");
+                    return false;
+                }
+                var dir = Path.GetDirectoryName(srcPath);
+                var bak = Path.Combine(dir, $"dy.sqlite.bak-fixext-{DateTime.Now:yyyyMMddHHmmss}");
+                File.Copy(srcPath, bak, true);
+                result.DbBackedUp = true;
+                result.Messages.Add($"正式回写前已备份数据库：{bak}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "补后缀：备份数据库失败");
+                result.Messages.Add($"备份数据库失败：{ex.Message}");
+                return false;
+            }
+        }
+
+        #endregion
 
     }
 }
