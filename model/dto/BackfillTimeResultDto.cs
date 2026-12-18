@@ -29,6 +29,9 @@ namespace dy.net.model.dto
         /// <summary>关注侧作者主页接口拉到的作品条目数。</summary>
         public long PostFetched { get; set; }
 
+        /// <summary>本地关注表无 sec_uid、经作品详情（detail）反查解析到 sec_uid 的作者数。</summary>
+        public long DetailResolved { get; set; }
+
         /// <summary>排查/提示明细。</summary>
         public List<string> Messages { get; set; } = new();
     }
