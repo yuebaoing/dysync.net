@@ -118,6 +118,12 @@ namespace dy.net.service
             return await _followRepository.GetBySecUId(uperId, myUid);
         }
 
+        /// <summary>按作者标识（数字 uid 或抖音号）查本地关注记录，取已存 sec_uid。</summary>
+        public async Task<DouyinFollowed> GetByAuthorId(string authorId)
+        {
+            return await _followRepository.GetByAuthorId(authorId);
+        }
+
         public async Task<DouyinFollowed> GetAuthorProfileAsync(string uperId, string uperName)
         {
             if (!string.IsNullOrWhiteSpace(uperId))
