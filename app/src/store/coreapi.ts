@@ -139,6 +139,14 @@ export const useApiStore = defineStore('coreapi', () => {
   async function GetBackfillProgress() {
     return http.request<any, Response<any>>('/api/video/statics/backfill-progress', 'get', undefined, { silent: true } as any);
   }
+  // 启动补后缀后台任务（dryRun=true 只演练不改名/不写库）。进度通过 GetFixExtProgress 轮询。
+  async function FixMissingExtensions(dryRun: boolean) {
+    return http.request<any, Response<any>>(`/api/video/statics/fix-ext?dryRun=${dryRun}`, 'post_json', {});
+  }
+  // 查询补后缀后台任务进度与完成结果（轮询，静默不触发顶部进度条）
+  async function GetFixExtProgress() {
+    return http.request<any, Response<any>>('/api/video/statics/fixext-progress', 'get', undefined, { silent: true } as any);
+  }
   // 视频作者统计分页
   async function VideoAuthorStatics(pageIndex: number, pageSize: number, keyword?: string) {
     const kw = (keyword ?? '').trim();
@@ -842,6 +850,8 @@ export const useApiStore = defineStore('coreapi', () => {
     ReconcileVideoStatics,
     BackfillVideoReleaseTime,
     GetBackfillProgress,
+    FixMissingExtensions,
+    GetFixExtProgress,
     VideoAuthorStatics,
     VideoAuthorOptions,
     VideoPageList,
