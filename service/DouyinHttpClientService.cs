@@ -858,26 +858,20 @@ namespace dy.net.service
         }
 
         /// <summary>
-        /// 落盘兜底：文件最终仍缺扩展名时，按文件头魔数补全扩展名；目标同名已存在则保留原样，不覆盖。
-        /// 返回实际保存路径（可能已改名）。
+        /// 落盘兜底：文件缺真实媒体后缀（含标题句点造成的伪后缀）时，按文件头魔数追加补全扩展名；
+        /// 目标同名已存在则保留原样，不覆盖。返回实际保存路径（可能已改名）。
         /// </summary>
         private static string EnsureExtensionFallback(string path)
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return path;
-                if (!MediaFormatDetector.HasNoExtension(path)) return path;
+                if (!MediaExtensionRepair.TryDetectRepairExt(path, out var ext)) return path;
 
-                var ext = MediaFormatDetector.DetectExt(path);
-                if (string.IsNullOrWhiteSpace(ext)) return path;
-
-                var dir = Path.GetDirectoryName(path);
-                var stem = Path.GetFileNameWithoutExtension(path);
-                var target = Path.Combine(dir, $"{stem}.{ext}");
-                if (File.Exists(target)) return path;
+                var target = MediaExtensionRepair.ResolveAvailableTarget(path, ext);
+                if (target == null) return path;
 
                 File.Move(path, target);
-                Log.Information($"下载兜底补全扩展名：{path} -> {target}");
+                Log.Information("下载兜底补全扩展名：{Src} -> {Target}", path, target);
                 return target;
             }
             catch (Exception ex)
