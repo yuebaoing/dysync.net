@@ -131,9 +131,13 @@ export const useApiStore = defineStore('coreapi', () => {
   async function ReconcileVideoStatics() {
     return http.request<any, Response<any>>('/api/video/statics/reconcile', 'post_json', {});
   }
-  // 回填历史假发布时间（dryRun=true 只演练不写库/不改文件）
+  // 启动回填后台任务（dryRun=true 只演练不写库/不改文件）。任务在后端运行，进度通过 GetBackfillProgress 轮询。
   async function BackfillVideoReleaseTime(dryRun: boolean) {
-    return http.request<any, Response<any>>(`/api/video/statics/backfill-time?dryRun=${dryRun}`, 'post_json', {}, { timeout: 300000 });
+    return http.request<any, Response<any>>(`/api/video/statics/backfill-time?dryRun=${dryRun}`, 'post_json', {});
+  }
+  // 查询回填后台任务进度与完成结果（轮询，静默不触发顶部进度条）
+  async function GetBackfillProgress() {
+    return http.request<any, Response<any>>('/api/video/statics/backfill-progress', 'get', undefined, { silent: true } as any);
   }
   // 视频作者统计分页
   async function VideoAuthorStatics(pageIndex: number, pageSize: number, keyword?: string) {
@@ -837,6 +841,7 @@ export const useApiStore = defineStore('coreapi', () => {
     VideoStatics,
     ReconcileVideoStatics,
     BackfillVideoReleaseTime,
+    GetBackfillProgress,
     VideoAuthorStatics,
     VideoAuthorOptions,
     VideoPageList,
