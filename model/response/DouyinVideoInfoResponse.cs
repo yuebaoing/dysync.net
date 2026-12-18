@@ -10,6 +10,10 @@ namespace dy.net.model.response
         [JsonProperty("aweme_list")]
         public List<Aweme> AwemeList { get; set; }
 
+        /// <summary>作品详情接口返回的单个作品节点（aweme/detail），用于反查作者 sec_uid。</summary>
+        [JsonProperty("aweme_detail")]
+        public Aweme AwemeDetail { get; set; }
+
         [JsonProperty("cursor")]
         public string Cursor { get; set; }
 
