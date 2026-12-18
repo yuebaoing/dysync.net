@@ -39,6 +39,13 @@
                 <div class="sync-progress-bar" :style="{ width: `${backfillPct}%` }"></div>
               </div>
               <div class="backfill-phase" v-if="backfilling" style="font-size:11px;color:#722ed1;margin-top:4px;">{{ backfillProgress.phase || '处理中…' }}</div>
+              <a-button type="primary" size="small" :loading="fixexting" @click="handleFixExt" style="margin-left:8px;flex-shrink:0;">
+                {{ fixexting ? `补后缀 ${fixextProgress.done}/${fixextProgress.total}（${fixextPct}%）` : '修复无后缀' }}
+              </a-button>
+              <div class="sync-progress" v-if="fixexting" style="width:100%;margin-top:6px;">
+                <div class="sync-progress-bar" :style="{ width: `${fixextPct}%` }"></div>
+              </div>
+              <div class="backfill-phase" v-if="fixexting" style="font-size:11px;color:#722ed1;margin-top:4px;">{{ fixextProgress.phase || '处理中…' }}</div>
             </div>
             <div class="stat-subitems">
               <div class="subitem" :title="`我喜欢的视频数: ${favoriteCount} (占用: ${favoriteSize}G)`">
@@ -555,6 +562,11 @@ const backfilling = ref<boolean>(false);
 const backfillProgress = ref<{ phase: string; done: number; total: number; message?: string; error?: string }>({ phase: '', done: 0, total: 0 });
 const backfillPct = computed(() => (backfillProgress.value.total > 0 ? Math.round((backfillProgress.value.done / backfillProgress.value.total) * 100) : 0));
 let backfillTimer: ReturnType<typeof setInterval> | null = null;
+// 补后缀后台任务进度：阶段 / 已完成 / 总数（任务在后端运行，前端轮询读取）
+const fixexting = ref<boolean>(false);
+const fixextProgress = ref<{ phase: string; done: number; total: number; message?: string; error?: string }>({ phase: '', done: 0, total: 0 });
+const fixextPct = computed(() => (fixextProgress.value.total > 0 ? Math.round((fixextProgress.value.done / fixextProgress.value.total) * 100) : 0));
+let fixextTimer: ReturnType<typeof setInterval> | null = null;
 const favoriteCount = ref<number>(0);
 const collectCount = ref<number>(0);
 const followCount = ref<number>(0);
@@ -719,6 +731,8 @@ onMounted(() => {
   }
   // 恢复后端仍在运行的回填任务状态与轮询
   void syncBackfillState();
+  // 恢复后端仍在运行的补后缀任务状态与轮询
+  void syncFixExtState();
 });
 
 onUnmounted(() => {
@@ -728,6 +742,7 @@ onUnmounted(() => {
     followContainer.removeEventListener('scroll', handleScroll);
   }
   stopBackfillPolling();
+  stopFixExtPolling();
 });
 
 // 监听关注Tab切换，初始化数据
@@ -901,6 +916,120 @@ const handleBackfillTime = () => {
     cancelText: '取消',
     maskClosable: false,
     onOk: () => startBackfill(true),
+  });
+};
+
+// ===== 修复无后缀文件（存量补扩展名） =====
+// 停止补后缀进度轮询
+const stopFixExtPolling = () => {
+  if (fixextTimer) {
+    clearInterval(fixextTimer);
+    fixextTimer = null;
+  }
+};
+
+// 进页面时读取后端补后缀状态：若任务仍在运行则恢复 loading 与轮询
+const syncFixExtState = async () => {
+  try {
+    const res = await useApiStore().GetFixExtProgress();
+    if (res?.code !== 0) return;
+    const p = res.data ?? {};
+    if (!p.running) return;
+    const dryRun = Boolean(p.dryRun);
+    fixexting.value = true;
+    stopFixExtPolling();
+    fixextTimer = setInterval(() => { void pollFixExtOnce(dryRun); }, 2000);
+    void pollFixExtOnce(dryRun);
+  } catch { /* 忽略进度恢复异常 */ }
+};
+
+// 拉取一次补后缀进度并更新状态；任务结束后按演练/正式分别处理
+const pollFixExtOnce = async (dryRun: boolean) => {
+  try {
+    const res = await useApiStore().GetFixExtProgress();
+    if (res?.code !== 0) {
+      message.error(res?.message || '补后缀进度读取失败');
+      fixexting.value = false;
+      stopFixExtPolling();
+      return;
+    }
+    const p = res.data ?? {};
+    fixextProgress.value = {
+      phase: p.phase || '',
+      done: p.done ?? 0,
+      total: p.total ?? 0,
+      message: p.message,
+      error: p.error,
+    };
+    if (p.running) return;
+
+    stopFixExtPolling();
+    fixexting.value = false;
+
+    if (p.error) {
+      message.error(p.error);
+      return;
+    }
+    const d = p.result ?? {};
+    const renameTotal = (d.dbRenamed ?? 0) + (d.orphanRenamed ?? 0);
+    if (dryRun) {
+      const msg = `演练：DB 关联扫描 ${d.dbScanned ?? 0}，可补全 DB 关联 ${d.dbRenamed ?? 0}、孤儿 ${d.orphanRenamed ?? 0}，无法识别 ${d.unknownSkipped ?? 0}，冲突跳过 ${d.conflictSkipped ?? 0}。`;
+      if (renameTotal > 0) {
+        message.success(msg);
+        Modal.confirm({
+          title: '确认正式补后缀',
+          content: `${msg} 是否正式为磁盘文件补全扩展名并更新数据库路径？`,
+          okText: '确认补全',
+          cancelText: '取消',
+          maskClosable: false,
+          onOk: () => startFixExt(false),
+        });
+      } else {
+        message.info(msg);
+      }
+    } else {
+      message.success(`补后缀完成：DB 关联 ${d.dbRenamed ?? 0}、孤儿 ${d.orphanRenamed ?? 0}，更新记录 ${d.recordsUpdated ?? 0}；无法识别 ${d.unknownSkipped ?? 0}，冲突跳过 ${d.conflictSkipped ?? 0}`);
+      await loadDashboardData();
+    }
+  } catch (err) {
+    console.error('补后缀进度轮询异常', err);
+  }
+};
+
+// 启动补后缀后台任务（dryRun=true 演练；false 正式补全），随后轮询进度
+const startFixExt = async (dryRun: boolean) => {
+  try {
+    const res = await useApiStore().FixMissingExtensions(dryRun);
+    if (res?.code !== 0) {
+      message.error(res?.message || '补后缀启动失败');
+      return;
+    }
+    const started = res.data?.started;
+    if (!started) {
+      message.warning(res.data?.message || '补后缀任务未能启动');
+      return;
+    }
+    fixexting.value = true;
+    stopFixExtPolling();
+    fixextTimer = setInterval(() => { void pollFixExtOnce(dryRun); }, 2000);
+    void pollFixExtOnce(dryRun);
+  } catch (err: any) {
+    console.error('补后缀启动异常', err);
+    fixexting.value = false;
+    message.error(err?.message || '补后缀启动失败');
+  }
+};
+
+// 修复无后缀文件：先演练（dryRun）统计可补全数量，二次确认后正式改名并更新数据库路径。
+const handleFixExt = () => {
+  if (fixexting.value) return;
+  Modal.confirm({
+    title: '修复无后缀文件',
+    content: '按文件头魔数为缺扩展名的图片/视频/音频补全后缀（只加扩展名、不改内容、不覆盖；同名冲突加序号）。DB 记录同步更新路径，无记录的孤儿文件只补磁盘后缀。将先演练统计数量，不改名、不写库。任务在后台运行，可离开当前页面。',
+    okText: '开始演练',
+    cancelText: '取消',
+    maskClosable: false,
+    onOk: () => startFixExt(true),
   });
 };
 const loadLogData = async () => {
