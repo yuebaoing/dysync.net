@@ -35,6 +35,9 @@ namespace dy.net
             // 构建应用
             var app = builder.Build();
 
+            // 挂载根容器，供后台长任务（回填等）新建独立 scope 使用，避免请求作用域释放后访问已 disposed provider。
+            DouyinVideoService.RootServices = app.Services;
+
             // 数据库建库/CodeFirst 只在启动阶段执行一次，完成后才开始接受请求。
             await app.Services.InitializeDatabaseAsync();
 
