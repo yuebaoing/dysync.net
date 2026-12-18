@@ -490,6 +490,43 @@ namespace dy.net.service
             }
         }
 
+        /// <summary>
+        /// 通过作品详情接口（aweme/detail）按 aweme_id 反查作者信息，取 sec_uid。
+        /// profile/other 对数字 uid 返 3170、对抖音号返 2，作品详情是当前可解析 sec_uid 的兜底通道。
+        /// </summary>
+        public async Task<Author> GetAwemeDetailAuthorAsync(string awemeId, string cookie)
+        {
+            if (string.IsNullOrWhiteSpace(awemeId) || string.IsNullOrWhiteSpace(cookie)) return null;
+            try
+            {
+                var requestUrl = "/aweme/v1/web/aweme/detail";
+                var requestParameters = DouyinRequestParamManager.CreateAwemeDetailParams(awemeId);
+                var refererValue = "https://www.douyin.com/";
+                using var response = await GetHttpResponseMessage(HttpMethod.Get, requestUrl, requestParameters, refererValue, cookie);
+                if (response.IsSuccessStatusCode)
+                {
+                    using var stream = await response.Content.ReadAsStreamAsync();
+                    using var reader = new StreamReader(stream);
+                    using var jsonReader = new JsonTextReader(reader);
+                    var model = JsonSerializer.Create(_jsonSettings).Deserialize<DouyinVideoInfoResponse>(jsonReader);
+                    var author = model?.AwemeDetail?.Author;
+                    if (author == null || string.IsNullOrWhiteSpace(author.SecUid))
+                    {
+                        Log.Error($"GetAwemeDetailAuthor fail: aweme={awemeId} status_code={model?.StatusCode}");
+                        return null;
+                    }
+                    return author;
+                }
+                Log.Error($"GetAwemeDetailAuthor fail: {response.StatusCode} aweme={awemeId}");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"GetAwemeDetailAuthor error: {ex.Message}", ex);
+                return null;
+            }
+        }
+
         public async Task<DouyinFollowInfoResponse> SyncMyFollows(string count, string offset, string secUserId, string cookie)
         {
             if (string.IsNullOrWhiteSpace(offset))
