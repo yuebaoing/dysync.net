@@ -27,6 +27,11 @@ namespace dy.net.service
         private readonly DouyinHttpClientService douyinHttpClientService;
         private readonly DouyinFollowService douyinFollowService;
         private readonly IServiceProvider serviceProvider;
+
+        // 根容器（应用级单例，Program 启动时挂载）。后台长任务必须从根容器新建 scope，
+        // 不能用请求作用域 provider：请求结束后作用域被释放，后台再 CreateScope 会抛
+        // "Cannot access a disposed object. Object name: 'IServiceProvider'"。
+        internal static IServiceProvider RootServices { get; set; }
         private static readonly SemaphoreSlim VideoMutationLock = new(1, 1);
         private static readonly Random _random = new();
 
@@ -1491,7 +1496,9 @@ namespace dy.net.service
         {
             try
             {
-                using var scope = serviceProvider.CreateScope();
+                // 优先用根容器新建独立 scope；RootServices 未挂载时退回注入 provider（兜底）。
+                var root = RootServices ?? serviceProvider;
+                using var scope = root.CreateScope();
                 var svc = scope.ServiceProvider.GetRequiredService<DouyinVideoService>();
                 var result = await svc.BackfillReleaseTimeAsync(dryRun);
                 lock (BackfillLock)
@@ -1597,6 +1604,18 @@ namespace dy.net.service
                         secUid = detailAuthor.SecUid;
                         secUidCache[fa.AuthorId] = secUid;
                         result.DetailResolved++;
+                        // 反查到的 sec_uid 回写关注表复用（仅真实回写阶段；dryRun 演练不落库）。
+                        if (!dryRun)
+                        {
+                            try
+                            {
+                                await douyinFollowService.UpsertResolvedAuthorAsync(detailAuthor, ck.MyUserId);
+                            }
+                            catch (Exception ex)
+                            {
+                                Serilog.Log.Error(ex, $"回填：反查 sec_uid 回写关注表失败 author={fa.AuthorId}");
+                            }
+                        }
                     }
                 }
 
