@@ -1438,24 +1438,39 @@ namespace dy.net.service
             var fake = all.Where(v => IsFakeReleaseTime(v.CreateTime)).ToList();
             result.FakeTimeScanned = fake.Count;
 
-            // 关注侧：对假时间记录里的作者逐个解析 sec_uid，拉主页作品
+            // 作者主页侧：对假时间记录里的作者逐个解析 sec_uid（本地关注表优先，在线 profile 兜底），拉主页作品。
+            // 喜欢侧与关注侧作者都纳入：喜欢作品若作者恰在关注列表，本地已有 sec_uid 可直接补拉。
             var followAuthors = fake
-                .Where(v => v.ViedoType == VideoTypeEnum.dy_follows && !string.IsNullOrWhiteSpace(v.AuthorId))
+                .Where(v => !string.IsNullOrWhiteSpace(v.AuthorId))
                 .Select(v => new { v.CookieId, v.AuthorId })
                 .GroupBy(x => x.AuthorId)
                 .Select(g => g.First())
                 .ToList();
+            var unresolvedAuthors = 0;
             foreach (var fa in followAuthors)
             {
                 var ck = cookies.FirstOrDefault(c => c.Id == fa.CookieId) ?? cookies.First();
                 if (ck == null) continue;
-                var profile = await douyinHttpClientService.GetAuthorProfileAsync(null, fa.AuthorId, ck.Cookies);
-                var secUid = profile?.SecUid;
+
+                string secUid = null;
+                var local = await douyinFollowService.GetByAuthorId(fa.AuthorId);
+                if (local != null && !string.IsNullOrWhiteSpace(local.SecUid))
+                {
+                    secUid = local.SecUid;
+                }
+
                 if (string.IsNullOrWhiteSpace(secUid))
                 {
-                    result.Messages.Add($"作者 {fa.AuthorId} 未取到 sec_uid，跳过其主页作品。");
+                    var profile = await douyinHttpClientService.GetAuthorProfileAsync(null, fa.AuthorId, ck.Cookies);
+                    secUid = profile?.SecUid;
+                }
+
+                if (string.IsNullOrWhiteSpace(secUid))
+                {
+                    unresolvedAuthors++;
                     continue;
                 }
+
                 var post = await FetchPostTimeMapAsync(secUid, ck.Cookies);
                 foreach (var kv in post)
                 {
@@ -1463,24 +1478,42 @@ namespace dy.net.service
                 }
                 result.PostFetched += post.Count;
             }
+            if (unresolvedAuthors > 0)
+            {
+                result.Messages.Add($"共 {unresolvedAuthors} 个作者未取到 sec_uid（本地无记录且在线被风控），跳过其主页作品。");
+            }
 
             var toUpdate = new List<DouyinVideo>();
             foreach (var v in fake)
             {
-                if (string.IsNullOrWhiteSpace(v.AwemeId)
-                    || !timeByAweme.TryGetValue(v.AwemeId, out var ts) || ts <= 0)
+                // 1) 接口命中真实发布时间
+                if (!string.IsNullOrWhiteSpace(v.AwemeId)
+                    && timeByAweme.TryGetValue(v.AwemeId, out var ts) && ts > 0)
                 {
-                    result.Unmatched++;
+                    result.Matched++;
+                    if (dryRun) continue;
+
+                    v.CreateTime = DateTimeUtil.Convert10BitTimestamp(ts);
+                    var files = AliveFiles(v);
+                    result.FilesWritten += MediaTimeWriter.Apply(files, ts);
+                    toUpdate.Add(v);
                     continue;
                 }
 
-                result.Matched++;
-                if (dryRun) continue;
+                // 2) 接口未命中：以本地存活文件 mtime（落盘时间）兜底回写发布时间
+                var mtime = GetAliveFileMtimeUnixSeconds(v);
+                if (mtime.HasValue && mtime.Value > 0)
+                {
+                    result.MtimeBackfilled++;
+                    if (dryRun) continue;
 
-                v.CreateTime = DateTimeUtil.Convert10BitTimestamp(ts);
-                var files = AliveFiles(v);
-                result.FilesWritten += MediaTimeWriter.Apply(files, ts);
-                toUpdate.Add(v);
+                    v.CreateTime = DateTimeUtil.Convert10BitTimestamp(mtime.Value);
+                    toUpdate.Add(v);
+                    continue;
+                }
+
+                // 3) 既无接口时间、本地也无存活文件，保留现状
+                result.Unmatched++;
             }
 
             if (!dryRun && toUpdate.Count > 0)
@@ -1490,7 +1523,7 @@ namespace dy.net.service
             }
             else if (dryRun)
             {
-                result.Messages.Add("演练模式（dryRun）：未写库、未改文件。");
+                result.Messages.Add($"演练模式（dryRun）：未写库、未改文件。命中 {result.Matched}，mtime 兜底 {result.MtimeBackfilled}，保留现状 {result.Unmatched}。");
             }
 
             return result;
@@ -1556,6 +1589,26 @@ namespace dy.net.service
         private static bool IsFakeReleaseTime(DateTime t)
             => t.Year == 2026 && t.Month == 1 && t.Day == 1
                && t.Hour == 0 && t.Minute == 0 && t.Second == 0;
+
+        /// <summary>取存活文件中第一个文件的最后修改时间（Unix 秒），用于接口未命中时的 mtime 兜底。</summary>
+        private static long? GetAliveFileMtimeUnixSeconds(DouyinVideo v)
+        {
+            foreach (var f in AliveFiles(v))
+            {
+                try
+                {
+                    if (File.Exists(f))
+                    {
+                        return new DateTimeOffset(File.GetLastWriteTimeUtc(f)).ToUnixTimeSeconds();
+                    }
+                }
+                catch
+                {
+                    // 单个文件读取失败继续尝试下一个
+                }
+            }
+            return null;
+        }
 
         internal static async Task<T> WithVideoMutationLockAsync<T>(Func<Task<T>> action)
         {
