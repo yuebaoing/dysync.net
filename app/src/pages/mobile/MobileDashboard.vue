@@ -32,6 +32,9 @@
               <a-button type="primary" size="small" :loading="reconciling" @click="handleReconcile" style="margin-left:10px;flex-shrink:0;">
                 同步磁盘
               </a-button>
+              <a-button type="primary" size="small" :loading="backfilling" @click="handleBackfillTime" style="margin-left:8px;flex-shrink:0;">
+                回填时间
+              </a-button>
             </div>
             <div class="stat-subitems">
               <div class="subitem" :title="`我喜欢的视频数: ${favoriteCount} (占用: ${favoriteSize}G)`">
@@ -543,6 +546,7 @@ interface QuaryParam {
 const totalVideos = ref<number>(0);
 const fileSizeTotal = ref<string>('0.00');
 const reconciling = ref<boolean>(false);
+const backfilling = ref<boolean>(false);
 const favoriteCount = ref<number>(0);
 const collectCount = ref<number>(0);
 const followCount = ref<number>(0);
@@ -773,6 +777,76 @@ const handleReconcile = async () => {
   } finally {
     reconciling.value = false;
   }
+};
+
+// 回填历史假发布时间：先演练（dryRun）统计命中，二次确认后正式回写数据库与本地文件元数据
+const handleBackfillTime = () => {
+  if (backfilling.value) return;
+  Modal.confirm({
+    title: '回填历史发布时间',
+    content: '从喜欢/作者主页接口读取真实发布时间，回写数据库并无损写入本地图片/视频元数据（不重编码）。将先演练统计命中情况，不写库、不改文件。',
+    okText: '开始演练',
+    cancelText: '取消',
+    maskClosable: false,
+    onOk: () =>
+      new Promise((resolve, reject) => {
+        backfilling.value = true;
+        useApiStore()
+          .BackfillVideoReleaseTime(true)
+          .then((res) => {
+            backfilling.value = false;
+            if (res?.code !== 0) {
+              message.error(res?.message || '回填演练失败');
+              reject(false);
+              return;
+            }
+            const d = res.data ?? {};
+            const msg = `演练：扫描假时间 ${d.fakeTimeScanned ?? 0} 条，命中 ${d.matched ?? 0}，未命中 ${d.unmatched ?? 0}，待写文件 ${d.filesWritten ?? 0} 个。`;
+            if ((d.matched ?? 0) > 0) {
+              message.success(msg);
+              Modal.confirm({
+                title: '确认正式回填',
+                content: `${msg} 是否正式回写数据库与本地文件？`,
+                okText: '确认回填',
+                cancelText: '取消',
+                maskClosable: false,
+                onOk: () =>
+                  new Promise((r2, j2) => {
+                    backfilling.value = true;
+                    useApiStore()
+                      .BackfillVideoReleaseTime(false)
+                      .then((r2res) => {
+                        backfilling.value = false;
+                        if (r2res?.code !== 0) {
+                          message.error(r2res?.message || '回填失败');
+                          j2(false);
+                          return;
+                        }
+                        const d2 = r2res.data ?? {};
+                        message.success(`回填完成：回写 ${d2.matched ?? 0} 条记录，写入文件 ${d2.filesWritten ?? 0} 个`);
+                        r2(true);
+                      })
+                      .catch((err) => {
+                        console.error('正式回填异常', err);
+                        backfilling.value = false;
+                        message.error(err?.message || '回填失败');
+                        j2(false);
+                      });
+                  }),
+              });
+            } else {
+              message.info(msg);
+            }
+            resolve(true);
+          })
+          .catch((err) => {
+            console.error('回填演练异常', err);
+            backfilling.value = false;
+            message.error(err?.message || '回填演练失败');
+            reject(false);
+          });
+      }),
+  });
 };
 const loadLogData = async () => {
   try {
