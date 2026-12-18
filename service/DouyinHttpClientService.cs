@@ -779,6 +779,9 @@ namespace dy.net.service
                     System.Buffers.ArrayPool<byte>.Shared.Return(buffer); // 归还缓冲区
                 }
 
+                // 兜底：落盘文件若最终仍缺扩展名，按文件头魔数补全，避免新链路再产出无后缀文件。
+                actualSavePath = EnsureExtensionFallback(actualSavePath);
+
                 return (true, actualSavePath);
             }
             catch
@@ -852,6 +855,36 @@ namespace dy.net.service
             }
 
             return ex.InnerException == null ? null : FindException<TException>(ex.InnerException);
+        }
+
+        /// <summary>
+        /// 落盘兜底：文件最终仍缺扩展名时，按文件头魔数补全扩展名；目标同名已存在则保留原样，不覆盖。
+        /// 返回实际保存路径（可能已改名）。
+        /// </summary>
+        private static string EnsureExtensionFallback(string path)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return path;
+                if (!MediaFormatDetector.HasNoExtension(path)) return path;
+
+                var ext = MediaFormatDetector.DetectExt(path);
+                if (string.IsNullOrWhiteSpace(ext)) return path;
+
+                var dir = Path.GetDirectoryName(path);
+                var stem = Path.GetFileNameWithoutExtension(path);
+                var target = Path.Combine(dir, $"{stem}.{ext}");
+                if (File.Exists(target)) return path;
+
+                File.Move(path, target);
+                Log.Information($"下载兜底补全扩展名：{path} -> {target}");
+                return target;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "下载兜底补全扩展名失败: {Path}", path);
+                return path;
+            }
         }
 
         private static void CleanupIncompleteFile(string savePath)
