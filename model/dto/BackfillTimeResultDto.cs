@@ -23,6 +23,9 @@ namespace dy.net.model.dto
         /// <summary>已写入真实发布时间的本地文件数（图片 EXIF / 视频 mvhd / mtime，不重编码）。</summary>
         public long FilesWritten { get; set; }
 
+        /// <summary>按发布年份归档到「作者目录/年份」子目录的文件数（文件名不变，两侧副本各自归档；同名冲突不覆盖）。</summary>
+        public long FilesMoved { get; set; }
+
         /// <summary>喜欢侧接口拉到的作品条目数。</summary>
         public long FavoriteFetched { get; set; }
 
