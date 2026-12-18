@@ -801,8 +801,8 @@ const handleBackfillTime = () => {
               return;
             }
             const d = res.data ?? {};
-            const msg = `演练：扫描假时间 ${d.fakeTimeScanned ?? 0} 条，命中 ${d.matched ?? 0}，未命中 ${d.unmatched ?? 0}，待写文件 ${d.filesWritten ?? 0} 个。`;
-            if ((d.matched ?? 0) > 0) {
+            const msg = `演练：扫描假时间 ${d.fakeTimeScanned ?? 0} 条，命中 ${d.matched ?? 0}，mtime 兜底 ${d.mtimeBackfilled ?? 0}，未命中 ${d.unmatched ?? 0}，待写文件 ${d.filesWritten ?? 0} 个。`;
+            if ((d.matched ?? 0) + (d.mtimeBackfilled ?? 0) > 0) {
               message.success(msg);
               Modal.confirm({
                 title: '确认正式回填',
@@ -823,7 +823,7 @@ const handleBackfillTime = () => {
                           return;
                         }
                         const d2 = r2res.data ?? {};
-                        message.success(`回填完成：回写 ${d2.matched ?? 0} 条记录，写入文件 ${d2.filesWritten ?? 0} 个`);
+                        message.success(`回填完成：命中回写 ${d2.matched ?? 0} 条，mtime 兜底 ${d2.mtimeBackfilled ?? 0} 条，写入文件 ${d2.filesWritten ?? 0} 个`);
                         r2(true);
                       })
                       .catch((err) => {
