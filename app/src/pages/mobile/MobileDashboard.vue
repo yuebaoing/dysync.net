@@ -33,8 +33,12 @@
                 同步磁盘
               </a-button>
               <a-button type="primary" size="small" :loading="backfilling" @click="handleBackfillTime" style="margin-left:8px;flex-shrink:0;">
-                回填时间
+                {{ backfilling ? `回填中 ${backfillProgress.done}/${backfillProgress.total}（${backfillPct}%）` : '回填时间' }}
               </a-button>
+              <div class="sync-progress" v-if="backfilling" style="width:100%;margin-top:6px;">
+                <div class="sync-progress-bar" :style="{ width: `${backfillPct}%` }"></div>
+              </div>
+              <div class="backfill-phase" v-if="backfilling" style="font-size:11px;color:#722ed1;margin-top:4px;">{{ backfillProgress.phase || '处理中…' }}</div>
             </div>
             <div class="stat-subitems">
               <div class="subitem" :title="`我喜欢的视频数: ${favoriteCount} (占用: ${favoriteSize}G)`">
@@ -547,6 +551,10 @@ const totalVideos = ref<number>(0);
 const fileSizeTotal = ref<string>('0.00');
 const reconciling = ref<boolean>(false);
 const backfilling = ref<boolean>(false);
+// 回填后台任务进度：阶段 / 已完成 / 总数（任务在后端运行，前端轮询读取）
+const backfillProgress = ref<{ phase: string; done: number; total: number; message?: string; error?: string }>({ phase: '', done: 0, total: 0 });
+const backfillPct = computed(() => (backfillProgress.value.total > 0 ? Math.round((backfillProgress.value.done / backfillProgress.value.total) * 100) : 0));
+let backfillTimer: ReturnType<typeof setInterval> | null = null;
 const favoriteCount = ref<number>(0);
 const collectCount = ref<number>(0);
 const followCount = ref<number>(0);
@@ -709,6 +717,8 @@ onMounted(() => {
   if (followContainer) {
     followContainer.addEventListener('scroll', handleScroll);
   }
+  // 恢复后端仍在运行的回填任务状态与轮询
+  void syncBackfillState();
 });
 
 onUnmounted(() => {
@@ -717,6 +727,7 @@ onUnmounted(() => {
   if (followContainer) {
     followContainer.removeEventListener('scroll', handleScroll);
   }
+  stopBackfillPolling();
 });
 
 // 监听关注Tab切换，初始化数据
@@ -779,73 +790,117 @@ const handleReconcile = async () => {
   }
 };
 
-// 回填历史假发布时间：先演练（dryRun）统计命中，二次确认后正式回写数据库与本地文件元数据
+// 停止回填进度轮询
+const stopBackfillPolling = () => {
+  if (backfillTimer) {
+    clearInterval(backfillTimer);
+    backfillTimer = null;
+  }
+};
+
+// 进页面时读取后端回填状态：若任务仍在运行则恢复 loading 与轮询
+const syncBackfillState = async () => {
+  try {
+    const res = await useApiStore().GetBackfillProgress();
+    if (res?.code !== 0) return;
+    const p = res.data ?? {};
+    if (!p.running) return;
+    const dryRun = Boolean(p.dryRun);
+    backfilling.value = true;
+    stopBackfillPolling();
+    backfillTimer = setInterval(() => { void pollBackfillOnce(dryRun); }, 2000);
+    void pollBackfillOnce(dryRun);
+  } catch { /* 忽略进度恢复异常 */ }
+};
+
+// 拉取一次回填进度并更新状态；任务结束后按演练/正式分别处理
+const pollBackfillOnce = async (dryRun: boolean) => {
+  try {
+    const res = await useApiStore().GetBackfillProgress();
+    if (res?.code !== 0) {
+      message.error(res?.message || '回填进度读取失败');
+      backfilling.value = false;
+      stopBackfillPolling();
+      return;
+    }
+    const p = res.data ?? {};
+    backfillProgress.value = {
+      phase: p.phase || '',
+      done: p.done ?? 0,
+      total: p.total ?? 0,
+      message: p.message,
+      error: p.error,
+    };
+    if (p.running) return;
+
+    // 任务已结束：停止轮询并按结果处理
+    stopBackfillPolling();
+    backfilling.value = false;
+
+    if (p.error) {
+      message.error(p.error);
+      return;
+    }
+    const d = p.result ?? {};
+    if (dryRun) {
+      const msg = `演练：扫描假时间 ${d.fakeTimeScanned ?? 0} 条，命中 ${d.matched ?? 0}，mtime 兜底 ${d.mtimeBackfilled ?? 0}，未命中 ${d.unmatched ?? 0}，待写文件 ${d.filesWritten ?? 0} 个。`;
+      if ((d.matched ?? 0) + (d.mtimeBackfilled ?? 0) > 0) {
+        message.success(msg);
+        Modal.confirm({
+          title: '确认正式回填',
+          content: `${msg} 是否正式回写数据库与本地文件？`,
+          okText: '确认回填',
+          cancelText: '取消',
+          maskClosable: false,
+          onOk: () => startBackfill(false),
+        });
+      } else {
+        message.info(msg);
+      }
+    } else {
+      message.success(`回填完成：命中回写 ${d.matched ?? 0} 条，mtime 兜底 ${d.mtimeBackfilled ?? 0} 条，写入文件 ${d.filesWritten ?? 0} 个`);
+      await loadDashboardData();
+    }
+  } catch (err) {
+    console.error('回填进度轮询异常', err);
+  }
+};
+
+// 启动回填后台任务（dryRun=true 演练；false 正式回写），随后轮询进度
+const startBackfill = async (dryRun: boolean) => {
+  try {
+    const res = await useApiStore().BackfillVideoReleaseTime(dryRun);
+    if (res?.code !== 0) {
+      message.error(res?.message || '回填启动失败');
+      return;
+    }
+    const started = res.data?.started;
+    if (!started) {
+      message.warning(res.data?.message || '回填任务未能启动');
+      return;
+    }
+    backfilling.value = true;
+    stopBackfillPolling();
+    backfillTimer = setInterval(() => { void pollBackfillOnce(dryRun); }, 2000);
+    void pollBackfillOnce(dryRun);
+  } catch (err: any) {
+    console.error('回填启动异常', err);
+    backfilling.value = false;
+    message.error(err?.message || '回填启动失败');
+  }
+};
+
+// 回填历史假发布时间：先演练（dryRun）统计命中，二次确认后正式回写数据库与本地文件元数据。
+// 任务在后端后台运行，可离开当前页面，进度在本页轮询展示。
 const handleBackfillTime = () => {
   if (backfilling.value) return;
   Modal.confirm({
     title: '回填历史发布时间',
-    content: '从喜欢/作者主页接口读取真实发布时间，回写数据库并无损写入本地图片/视频元数据（不重编码）。将先演练统计命中情况，不写库、不改文件。',
+    content: '从喜欢/作者主页接口读取真实发布时间，回写数据库并无损写入本地图片/视频元数据（不重编码）。将先演练统计命中情况，不写库、不改文件。任务在后台运行，可离开当前页面。',
     okText: '开始演练',
     cancelText: '取消',
     maskClosable: false,
-    onOk: () =>
-      new Promise((resolve, reject) => {
-        backfilling.value = true;
-        useApiStore()
-          .BackfillVideoReleaseTime(true)
-          .then((res) => {
-            backfilling.value = false;
-            if (res?.code !== 0) {
-              message.error(res?.message || '回填演练失败');
-              reject(false);
-              return;
-            }
-            const d = res.data ?? {};
-            const msg = `演练：扫描假时间 ${d.fakeTimeScanned ?? 0} 条，命中 ${d.matched ?? 0}，mtime 兜底 ${d.mtimeBackfilled ?? 0}，未命中 ${d.unmatched ?? 0}，待写文件 ${d.filesWritten ?? 0} 个。`;
-            if ((d.matched ?? 0) + (d.mtimeBackfilled ?? 0) > 0) {
-              message.success(msg);
-              Modal.confirm({
-                title: '确认正式回填',
-                content: `${msg} 是否正式回写数据库与本地文件？`,
-                okText: '确认回填',
-                cancelText: '取消',
-                maskClosable: false,
-                onOk: () =>
-                  new Promise((r2, j2) => {
-                    backfilling.value = true;
-                    useApiStore()
-                      .BackfillVideoReleaseTime(false)
-                      .then((r2res) => {
-                        backfilling.value = false;
-                        if (r2res?.code !== 0) {
-                          message.error(r2res?.message || '回填失败');
-                          j2(false);
-                          return;
-                        }
-                        const d2 = r2res.data ?? {};
-                        message.success(`回填完成：命中回写 ${d2.matched ?? 0} 条，mtime 兜底 ${d2.mtimeBackfilled ?? 0} 条，写入文件 ${d2.filesWritten ?? 0} 个`);
-                        r2(true);
-                      })
-                      .catch((err) => {
-                        console.error('正式回填异常', err);
-                        backfilling.value = false;
-                        message.error(err?.message || '回填失败');
-                        j2(false);
-                      });
-                  }),
-              });
-            } else {
-              message.info(msg);
-            }
-            resolve(true);
-          })
-          .catch((err) => {
-            console.error('回填演练异常', err);
-            backfilling.value = false;
-            message.error(err?.message || '回填演练失败');
-            reject(false);
-          });
-      }),
+    onOk: () => startBackfill(true),
   });
 };
 const loadLogData = async () => {
@@ -1543,6 +1598,22 @@ html.dark-mode .enable-sync-area {
 
 html.dark-mode .enable-sync-label {
   color: #9fc4ec;
+}
+
+.sync-progress {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(114, 46, 209, 0.15);
+  overflow: hidden;
+}
+.sync-progress-bar {
+  height: 100%;
+  border-radius: 2px;
+  background: #722ed1;
+  transition: width 0.25s ease;
+}
+.backfill-phase {
+  line-height: 1.4;
 }
 </style>
 
