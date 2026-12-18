@@ -7,6 +7,7 @@ using dy.net.utils;
 using Newtonsoft.Json;
 using Serilog;
 using SqlSugar;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -24,6 +25,14 @@ namespace dy.net.service
         private readonly DouyinHttpClientService douyinHttpClientService;
         private readonly DouyinFollowService douyinFollowService;
         private static readonly SemaphoreSlim VideoMutationLock = new(1, 1);
+        private static readonly Random _random = new();
+
+        /// <summary>
+        /// 串行请求之间的随机退避，避免短时间连续打接口触发风控（3170/参数无效）。
+        /// 回填全程保持单线程串行，不并发。
+        /// </summary>
+        private static Task DelayBetweenRequestsAsync(int minSeconds = 2, int maxSeconds = 4)
+            => Task.Delay(TimeSpan.FromSeconds(_random.Next(minSeconds, maxSeconds + 1)));
 
         public DouyinVideoService(
             DouyinVideoRepository dyCollectVideoRepository,
@@ -562,9 +571,14 @@ namespace dy.net.service
             var items = new List<object>();
             var success = 0;
             var failed = 0;
+            var authorIndex = 0;
 
             foreach (var author in authors)
             {
+                // 作者之间随机退避，避免连续批量拉 profile 触发风控
+                if (authorIndex > 0) await DelayBetweenRequestsAsync(1, 3);
+                authorIndex++;
+
                 var authorId = author.UperId;
                 var authorName = author.Name;
                 try
@@ -1447,8 +1461,13 @@ namespace dy.net.service
                 .Select(g => g.First())
                 .ToList();
             var unresolvedAuthors = 0;
+            var authorIndex = 0;
             foreach (var fa in followAuthors)
             {
+                // 作者之间随机退避，避免连续拉多个博主主页触发风控
+                if (authorIndex > 0) await DelayBetweenRequestsAsync(1, 3);
+                authorIndex++;
+
                 var ck = cookies.FirstOrDefault(c => c.Id == fa.CookieId) ?? cookies.First();
                 if (ck == null) continue;
 
@@ -1534,8 +1553,11 @@ namespace dy.net.service
             string cursor = "0";
             const string count = "18";
             int guard = 300;
+            bool firstPage = true;
             while (guard-- > 0)
             {
+                if (!firstPage) await DelayBetweenRequestsAsync(2, 4);
+                firstPage = false;
                 var data = await douyinHttpClientService.SyncFavoriteVideos(count, cursor, ck.SecUserId, ck.Cookies);
                 if (data?.AwemeList == null) break;
 
@@ -1562,8 +1584,11 @@ namespace dy.net.service
             string cursor = "0";
             const string count = "18";
             int guard = 300;
+            bool firstPage = true;
             while (guard-- > 0)
             {
+                if (!firstPage) await DelayBetweenRequestsAsync(2, 4);
+                firstPage = false;
                 var data = await douyinHttpClientService.SyncUpderPostVideos(count, cursor, secUid, cookie);
                 if (data?.AwemeList == null) break;
 
