@@ -169,6 +169,10 @@ namespace dy.net.utils
         public static Dictionary<string, string> CreateProfileByUserIdParams(string userId) =>
             Create(InitBaseParams(), ("user_id", userId));
 
+        /// <summary>创建作品详情（aweme/detail）请求参数：按 aweme_id 反查作者 sec_uid。</summary>
+        public static Dictionary<string, string> CreateAwemeDetailParams(string awemeId) =>
+            Create(InitBaseParams(), ("aweme_id", awemeId), ("publish_video_strategy_type", "2"));
+
         /// <summary>创建博主发布作品请求参数。</summary>
         public static Dictionary<string, string> CreatePostParams(
             string secUserId, string cursor, string count) =>
