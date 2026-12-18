@@ -184,75 +184,118 @@ namespace dy.net.Controllers
                 return NotFound();
 
             var local = FindLocalCover(video);
-            if (local == null && !IsRemoteCoverUrl(video.VideoCoverUrl))
+            if (local == null)
             {
-                // 本地无封面且远端封面也为空：纯视频用 ffmpeg 从 mp4 抽帧补一张 poster 兜底。
+                // 本地没有现成封面/poster 时，只要主文件内容是可解码视频就抽帧兜底。
+                // 不能因为存在远端 VideoCoverUrl 就跳过：老作品的抖音签名封面常 403/404，
+                // 此时 302 到远端只会让前端拿到坏图并显示播放占位。本地抽帧成功后优先返回本地文件。
                 local = EnsurePoster(video);
             }
             return LocalImageOrRedirect(local, video.VideoCoverUrl);
         }
 
-        /// <summary>远端封面地址是否为可用的 http(s) 绝对地址。</summary>
-        private static bool IsRemoteCoverUrl(string remoteUrl)
-        {
-            return Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri)
-                && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
-        }
+        /// <summary>
+        /// 同一 poster 的抽帧串行化：封面墙一次会并发请求几十张，避免同时拉起大量 ffmpeg 打满 NAS CPU。
+        /// </summary>
+        private static readonly object PosterExtractLock = new();
 
         /// <summary>
-        /// 对本地存在的纯视频 mp4 抽首帧生成 &lt;stem&gt;-poster.jpg，作为无远端封面时的兜底封面。
-        /// 已有 poster 直接返回；ffmpeg 不可用或抽帧失败返回 null。
+        /// 本地无封面时，按文件头确认是视频容器后抽首帧生成 &lt;stem&gt;-poster.jpg 作为兜底封面。
+        /// 不依赖 .mp4 后缀（历史文件可能无后缀或带伪扩展名）；已有 poster 直接返回；
+        /// ffmpeg 不可用、超时或抽帧失败返回 null，由调用方回退远端 URL 或 404。
         /// </summary>
         private string EnsurePoster(DouyinVideo video)
         {
-            var mp4 = video.VideoSavePath;
-            if (string.IsNullOrWhiteSpace(mp4) || !System.IO.File.Exists(mp4))
+            var mediaPath = video.VideoSavePath;
+            if (string.IsNullOrWhiteSpace(mediaPath) || !System.IO.File.Exists(mediaPath))
                 return null;
 
-            var ext = Path.GetExtension(mp4).ToLowerInvariant();
-            if (ext != ".mp4")
+            // 按内容判定为视频容器才抽帧；图文首图、音频等不走这里。
+            var mediaKind = MediaFormatDetector.DetectExt(mediaPath);
+            if (mediaKind != "mp4" && mediaKind != "webm")
                 return null;
 
-            try
+            var directory = Path.GetDirectoryName(mediaPath);
+            if (string.IsNullOrEmpty(directory))
+                return null;
+
+            var poster = Path.Combine(directory, Path.GetFileNameWithoutExtension(mediaPath) + "-poster.jpg");
+            if (IsExistingImage(poster))
+                return poster;
+
+            lock (PosterExtractLock)
             {
-                var directory = Path.GetDirectoryName(mp4);
-                if (string.IsNullOrEmpty(directory))
-                    return null;
-
-                var poster = Path.Combine(directory, Path.GetFileNameWithoutExtension(mp4) + "-poster.jpg");
+                // 等待锁期间可能已由其他请求生成。
                 if (IsExistingImage(poster))
                     return poster;
 
-                var psi = new System.Diagnostics.ProcessStartInfo
+                System.Diagnostics.Process process = null;
+                try
                 {
-                    FileName = "ffmpeg",
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                psi.ArgumentList.Add("-y");
-                psi.ArgumentList.Add("-ss");
-                psi.ArgumentList.Add("00:00:01");
-                psi.ArgumentList.Add("-i");
-                psi.ArgumentList.Add(mp4);
-                psi.ArgumentList.Add("-frames:v");
-                psi.ArgumentList.Add("1");
-                psi.ArgumentList.Add("-q:v");
-                psi.ArgumentList.Add("3");
-                psi.ArgumentList.Add(poster);
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "ffmpeg",
+                        // 不重定向输出，避免单帧输出虽少但极端情况下管道缓冲写满导致 ffmpeg 阻塞；
+                        // -nostdin 防止 ffmpeg 等待交互输入。
+                        RedirectStandardError = false,
+                        RedirectStandardOutput = false,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    psi.ArgumentList.Add("-nostdin");
+                    psi.ArgumentList.Add("-y");
+                    // 不做 -ss 跳转，直接取解码出的第一帧；数秒的短视频 seek 到第 1 秒可能越过结尾而无帧。
+                    psi.ArgumentList.Add("-i");
+                    psi.ArgumentList.Add(mediaPath);
+                    psi.ArgumentList.Add("-frames:v");
+                    psi.ArgumentList.Add("1");
+                    psi.ArgumentList.Add("-q:v");
+                    psi.ArgumentList.Add("3");
+                    psi.ArgumentList.Add(poster);
 
-                using (var process = System.Diagnostics.Process.Start(psi))
-                {
-                    process.WaitForExit(15000);
+                    process = System.Diagnostics.Process.Start(psi);
+                    if (process == null)
+                        return null;
+
+                    if (!process.WaitForExit(20000))
+                    {
+                        try { process.Kill(true); } catch { }
+                        Serilog.Log.Warning("封面兜底抽帧超时(20s) {Vid} {Path}", video.Id, mediaPath);
+                        TryDeleteBrokenPoster(poster);
+                        return null;
+                    }
+
+                    if (process.ExitCode == 0 && IsExistingImage(poster))
+                    {
+                        Serilog.Log.Information("封面兜底：已为 {Vid} 生成 poster {Poster}", video.Id, poster);
+                        return poster;
+                    }
+
+                    Serilog.Log.Warning("封面兜底抽帧失败 exit={Code} {Vid} {Path}", process.ExitCode, video.Id, mediaPath);
+                    TryDeleteBrokenPoster(poster);
+                    return null;
                 }
+                catch (Exception ex)
+                {
+                    Serilog.Log.Warning(ex, "封面兜底抽帧异常 {Vid}", video.Id);
+                    TryDeleteBrokenPoster(poster);
+                    return null;
+                }
+                finally
+                {
+                    process?.Dispose();
+                }
+            }
+        }
 
-                return IsExistingImage(poster) ? poster : null;
-            }
-            catch
+        private static void TryDeleteBrokenPoster(string poster)
+        {
+            try
             {
-                return null;
+                if (System.IO.File.Exists(poster) && new FileInfo(poster).Length == 0)
+                    System.IO.File.Delete(poster);
             }
+            catch { /* 清理失败不影响主流程 */ }
         }
 
         /// <summary>
@@ -379,27 +422,32 @@ namespace dy.net.Controllers
                 return false;
 
             var extension = Path.GetExtension(path).ToLowerInvariant();
-            if (extension == ".jpg" || extension == ".jpeg" || extension == ".png" || extension == ".webp")
+            if (extension == ".jpg" || extension == ".jpeg" || extension == ".png"
+                || extension == ".webp" || extension == ".gif")
                 return true;
 
-            // 无扩展名的旧残留文件：按文件头魔数兜底识别为图片
-            return string.IsNullOrEmpty(extension) && MediaFormatDetector.DetectImageMagic(path) != null;
+            // 无扩展名，或带的是标题句点形成的伪扩展名（如 ".你说呢"）：按文件头魔数确认是否图片。
+            // 不能只在扩展名为空时才识别，否则伪后缀图文首图无法作为封面输出。
+            return MediaFormatDetector.DetectImageMagic(path) != null;
         }
 
         private static string GetImageContentType(string path)
         {
             var extension = Path.GetExtension(path).ToLowerInvariant();
-            if (!string.IsNullOrEmpty(extension))
+            switch (extension)
             {
-                return extension switch
-                {
-                    ".png" => "image/png",
-                    ".webp" => "image/webp",
-                    ".gif" => "image/gif",
-                    _ => "image/jpeg"
-                };
+                case ".jpg":
+                case ".jpeg":
+                    return "image/jpeg";
+                case ".png":
+                    return "image/png";
+                case ".webp":
+                    return "image/webp";
+                case ".gif":
+                    return "image/gif";
             }
-            // 无扩展名旧残留：按文件头魔数判定内容类型
+
+            // 无扩展名或伪扩展名：按文件头魔数判定真实内容类型，兜底 jpeg。
             return MediaFormatDetector.DetectImageMagic(path) switch
             {
                 "png" => "image/png",
