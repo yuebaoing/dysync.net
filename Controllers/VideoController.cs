@@ -443,6 +443,21 @@ namespace dy.net.Controllers
             return ApiResult.Success(douyinVideoService.GetBackfillProgress());
         }
 
+        /// <summary>启动补后缀后台任务（dryRun=true 只演练，不改名、不写库）。任务在后台运行，进度通过 fixext-progress 查询。</summary>
+        [HttpPost("statics/fix-ext")]
+        public async Task<IActionResult> FixMissingExtensions([FromQuery] bool dryRun = true)
+        {
+            var (started, message, progress) = await douyinVideoService.StartFixExtAsync(dryRun);
+            return ApiResult.Success(new { started, message, progress });
+        }
+
+        /// <summary>查询补后缀后台任务进度与完成结果。</summary>
+        [HttpGet("statics/fixext-progress")]
+        public IActionResult GetFixExtProgress()
+        {
+            return ApiResult.Success(douyinVideoService.GetFixExtProgress());
+        }
+
         /// <summary>分页查询视频作者统计，按视频数量倒序。</summary>
         [HttpGet("statics/authors")]
         public async Task<IActionResult> GetAuthorStaticsAsync(
