@@ -1165,6 +1165,62 @@ namespace dy.net.service
             return list;
         }
 
+        /// <summary>
+        /// 把作品存活文件按发布年份归档到「作者目录/年份」子目录；文件名不变，两侧副本（favorite/uper）各自归档。
+        /// 已是目标年份则跳过；目标同名已存在则跳过且不覆盖。回写记录的主路径与 SavedFiles。返回实际移动文件数。
+        /// </summary>
+        private int RelocateFilesByYear(DouyinVideo v, DateTime dt)
+        {
+            if (v == null || dt.Year < 1970 || dt.Year > 2100) return 0;
+            var alive = AliveFiles(v);
+            if (alive.Count == 0) return 0;
+
+            var year = dt.Year.ToString("0000");
+            var newPaths = new List<string>();
+            var moved = 0;
+
+            foreach (var src in alive)
+            {
+                try
+                {
+                    var authorDir = ResolveAuthorDir(src);
+                    if (string.IsNullOrWhiteSpace(authorDir)) { newPaths.Add(src); continue; }
+                    var targetDir = Path.Combine(authorDir, year);
+                    var srcDir = Path.GetDirectoryName(src);
+                    var fileName = Path.GetFileName(src);
+
+                    if (string.Equals(srcDir, targetDir, StringComparison.OrdinalIgnoreCase))
+                    {
+                        newPaths.Add(src);
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(targetDir);
+                    var dst = Path.Combine(targetDir, fileName);
+                    if (File.Exists(dst))
+                    {
+                        // 同名冲突：不覆盖，保留源文件并记录原路径
+                        Log.Warning("按年份归档冲突，目标已存在，跳过移动: {Src} -> {Dst}", src, dst);
+                        newPaths.Add(src);
+                        continue;
+                    }
+
+                    File.Move(src, dst);
+                    moved++;
+                    newPaths.Add(dst);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "按年份归档文件失败: {Path}", src);
+                    newPaths.Add(src);
+                }
+            }
+
+            v.VideoSavePath = PickPrimaryFile(newPaths);
+            v.SavedFiles = JsonConvert.SerializeObject(newPaths);
+            return moved;
+        }
+
         private static readonly HashSet<string> ImageExts = new(StringComparer.OrdinalIgnoreCase)
         { ".jpg", ".jpeg", ".png", ".webp" };
 
@@ -1654,6 +1710,7 @@ namespace dy.net.service
                     v.CreateTime = DateTimeUtil.Convert10BitTimestamp(ts);
                     var files = AliveFiles(v);
                     result.FilesWritten += MediaTimeWriter.Apply(files, ts);
+                    result.FilesMoved += RelocateFilesByYear(v, v.CreateTime);
                     toUpdate.Add(v);
                     continue;
                 }
@@ -1666,6 +1723,7 @@ namespace dy.net.service
                     if (dryRun) continue;
 
                     v.CreateTime = DateTimeUtil.Convert10BitTimestamp(mtime.Value);
+                    result.FilesMoved += RelocateFilesByYear(v, v.CreateTime);
                     toUpdate.Add(v);
                     continue;
                 }
@@ -1677,7 +1735,7 @@ namespace dy.net.service
             if (!dryRun && toUpdate.Count > 0)
             {
                 await _dyCollectVideoRepository.UpdateRangeAsync(toUpdate);
-                result.Messages.Add($"已回写 {toUpdate.Count} 条记录的发布时间。");
+                result.Messages.Add($"已回写 {toUpdate.Count} 条记录的发布时间，按年份归档文件 {result.FilesMoved} 个。");
             }
             else if (dryRun)
             {
