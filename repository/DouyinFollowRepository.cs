@@ -74,6 +74,15 @@ namespace dy.net.repository
             return await this.GetFirstAsync(x => x.SecUid == secUid);
         }
 
+        /// <summary>
+        /// 按作者标识查关注记录：同时匹配数字 UperId 与抖音号 DouyinNo（AuthorId 两种形态都覆盖）。
+        /// </summary>
+        public async Task<DouyinFollowed> GetByAuthorId(string authorId)
+        {
+            if (string.IsNullOrWhiteSpace(authorId)) return null;
+            return await this.GetFirstAsync(x => x.UperId == authorId || x.DouyinNo == authorId);
+        }
+
 
         public async Task<DouyinFollowed> GetBySecUId(string uperId, string myId)
         {
