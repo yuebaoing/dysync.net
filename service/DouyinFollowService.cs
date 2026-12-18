@@ -3,6 +3,7 @@ using dy.net.model.dto;
 using dy.net.model.entity;
 using dy.net.model.response;
 using dy.net.repository;
+using dy.net.utils;
 using SqlSugar;
 
 namespace dy.net.service
@@ -122,6 +123,64 @@ namespace dy.net.service
         public async Task<DouyinFollowed> GetByAuthorId(string authorId)
         {
             return await _followRepository.GetByAuthorId(authorId);
+        }
+
+        /// <summary>
+        /// 回填/detail 反查成功后补录作者到关注表（IsNoFollowed 标记非关注），供后续同步资料/头像与下次回填本地命中复用。
+        /// 同 sec_uid 已存在则跳过；本地按 uid/抖音号已有记录则补齐 SecUid 等字段；否则新增。
+        /// </summary>
+        /// <returns>true 表示新增或更新落库；false 表示已存在无需写。</returns>
+        public async Task<bool> UpsertResolvedAuthorAsync(Author author, string myUserId)
+        {
+            if (author == null || string.IsNullOrWhiteSpace(author.SecUid) || string.IsNullOrWhiteSpace(myUserId))
+            {
+                return false;
+            }
+
+            // 1) 同 sec_uid 已存在（不区分账号），跳过避免重复。
+            var bySec = await _followRepository.GetBySecUId(author.SecUid);
+            if (bySec != null) return false;
+
+            var douyinNo = !string.IsNullOrWhiteSpace(author.UniqueId) ? author.UniqueId : author.ShortId;
+            var avatar = author.AvatarLarger?.UrlList?.FirstOrDefault()
+                         ?? author.AvatarThumb?.UrlList?.FirstOrDefault()
+                         ?? "";
+
+            // 2) 本地按 uid / 抖音号已有记录（可能 SecUid 为空），补齐字段。
+            var byId = await _followRepository.GetByAuthorId(author.Uid)
+                       ?? await _followRepository.GetByAuthorId(douyinNo);
+            if (byId != null)
+            {
+                byId.SecUid = author.SecUid;
+                if (!string.IsNullOrWhiteSpace(author.Uid)) byId.UperId = author.Uid;
+                if (!string.IsNullOrWhiteSpace(douyinNo)) byId.DouyinNo = douyinNo;
+                if (!string.IsNullOrWhiteSpace(author.Nickname)) byId.UperName = author.Nickname;
+                if (!string.IsNullOrWhiteSpace(avatar)) byId.UperAvatar = avatar;
+                byId.LastSyncTime = DateTime.UtcNow;
+                return await _followRepository.Update(byId);
+            }
+
+            // 3) 全新新增，标记非关注（反查补录，未开启同步）。
+            var displayName = !string.IsNullOrWhiteSpace(author.Nickname) ? author.Nickname
+                              : (!string.IsNullOrWhiteSpace(douyinNo) ? douyinNo : author.Uid)
+                              ?? author.SecUid;
+            var entity = new DouyinFollowed
+            {
+                Id = IdGener.GetLong().ToString(),
+                SecUid = author.SecUid,
+                UperName = displayName,
+                UperAvatar = avatar,
+                mySelfId = myUserId,
+                UperId = author.Uid,
+                DouyinNo = douyinNo,
+                Signature = author.Signature ?? "",
+                IsNoFollowed = true,
+                OpenSync = false,
+                FullSync = false,
+                LastSyncTime = DateTime.UtcNow,
+                SavePath = DouyinFileNameHelper.SanitizeLinuxFileName(displayName, author.Uid ?? douyinNo, true)
+            };
+            return await _followRepository.InsertAsync(entity);
         }
 
         public async Task<DouyinFollowed> GetAuthorProfileAsync(string uperId, string uperName)
