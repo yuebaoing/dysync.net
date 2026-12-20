@@ -29,23 +29,31 @@
                   </div>
                 </div>
               </div>
-              <a-button type="primary" size="small" :loading="reconciling" @click="handleReconcile" style="margin-left:10px;flex-shrink:0;">
-                同步磁盘
-              </a-button>
-              <a-button type="primary" size="small" :loading="backfilling" @click="handleBackfillTime" style="margin-left:8px;flex-shrink:0;">
-                {{ backfilling ? `回填中 ${backfillProgress.done}/${backfillProgress.total}（${backfillPct}%）` : '回填时间' }}
-              </a-button>
-              <div class="sync-progress" v-if="backfilling" style="width:100%;margin-top:6px;">
-                <div class="sync-progress-bar" :style="{ width: `${backfillPct}%` }"></div>
+              <div class="header-actions">
+                <div class="action-cell">
+                  <a-button type="primary" size="small" :loading="reconciling" @click="handleReconcile">
+                    同步磁盘
+                  </a-button>
+                </div>
+                <div class="action-cell" :class="{ 'is-busy': backfilling }">
+                  <a-button type="primary" size="small" :loading="backfilling" @click="handleBackfillTime">
+                    {{ backfilling ? `回填中 ${backfillProgress.done}/${backfillProgress.total}（${backfillPct}%）` : '回填时间' }}
+                  </a-button>
+                  <div class="sync-progress" v-if="backfilling" style="width:100%;margin-top:6px;">
+                    <div class="sync-progress-bar" :style="{ width: `${backfillPct}%` }"></div>
+                  </div>
+                  <div class="backfill-phase" v-if="backfilling" style="font-size:11px;color:#722ed1;margin-top:4px;">{{ backfillProgress.phase || '处理中…' }}</div>
+                </div>
+                <div class="action-cell" :class="{ 'is-busy': fixexting }">
+                  <a-button type="primary" size="small" :loading="fixexting" @click="handleFixExt">
+                    {{ fixexting ? `补后缀 ${fixextProgress.done}/${fixextProgress.total}（${fixextPct}%）` : '修复无后缀' }}
+                  </a-button>
+                  <div class="sync-progress" v-if="fixexting" style="width:100%;margin-top:6px;">
+                    <div class="sync-progress-bar" :style="{ width: `${fixextPct}%` }"></div>
+                  </div>
+                  <div class="backfill-phase" v-if="fixexting" style="font-size:11px;color:#722ed1;margin-top:4px;">{{ fixextProgress.phase || '处理中…' }}</div>
+                </div>
               </div>
-              <div class="backfill-phase" v-if="backfilling" style="font-size:11px;color:#722ed1;margin-top:4px;">{{ backfillProgress.phase || '处理中…' }}</div>
-              <a-button type="primary" size="small" :loading="fixexting" @click="handleFixExt" style="margin-left:8px;flex-shrink:0;">
-                {{ fixexting ? `补后缀 ${fixextProgress.done}/${fixextProgress.total}（${fixextPct}%）` : '修复无后缀' }}
-              </a-button>
-              <div class="sync-progress" v-if="fixexting" style="width:100%;margin-top:6px;">
-                <div class="sync-progress-bar" :style="{ width: `${fixextPct}%` }"></div>
-              </div>
-              <div class="backfill-phase" v-if="fixexting" style="font-size:11px;color:#722ed1;margin-top:4px;">{{ fixextProgress.phase || '处理中…' }}</div>
             </div>
             <div class="stat-subitems">
               <div class="subitem" :title="`我喜欢的视频数: ${favoriteCount} (占用: ${favoriteSize}G)`">
@@ -4919,6 +4927,73 @@ html.dark-mode .secondary-card .empty-video-list {
 
   .secondary-card .video-time {
     justify-content: flex-start;
+  }
+}
+
+/* ===== 顶部操作区：数字与按钮分离，窄屏按钮两排，避免大数字被挤压重叠 ===== */
+.stats-overview .primary-card .header-actions {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.stats-overview .primary-card .header-actions .action-cell {
+  min-width: 0;
+}
+
+.stats-overview .primary-card .header-actions .action-cell .ant-btn {
+  margin-left: 0;
+}
+
+/* 数字极值保护：允许收缩且不换行重叠 */
+.stats-overview .primary-card .summary-stat-item {
+  min-width: 0;
+}
+
+.stats-overview .primary-card .summary-stat-item .stat-value,
+.stats-overview .primary-card .summary-stat-item .video-count,
+.stats-overview .primary-card .summary-stat-item .size-count {
+  white-space: nowrap;
+}
+
+@media screen and (max-width: 600px) {
+  .stats-overview .primary-card .stat-header {
+    flex-wrap: wrap;
+    align-items: stretch;
+  }
+
+  .stats-overview .primary-card .header-left {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .stats-overview .primary-card .header-actions {
+    flex: 1 1 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 10px;
+    width: 100%;
+    margin-top: 2px;
+  }
+
+  .stats-overview .primary-card .header-actions .action-cell {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .stats-overview .primary-card .header-actions .action-cell .ant-btn {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  /* 任务进行中时按钮文案变长且带进度条，该格独占整行，避免半列截断 */
+  .stats-overview .primary-card .header-actions .action-cell.is-busy {
+    grid-column: 1 / -1;
   }
 }
 </style>
