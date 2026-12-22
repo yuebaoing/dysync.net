@@ -183,17 +183,17 @@
               </a-button>
             </a-popover>
           </div>
-          <div class="info-item info-delete-item">
+          <div v-if="currentIsImage" class="info-item info-delete-item">
             <a-button
               danger
               size="small"
               class="preview-delete-btn"
-              :loading="previewDeleting"
+              :loading="imageDeleting"
               :disabled="!currentVideoInfo?.id"
-              @click="handleDeleteCurrent"
+              @click="handleDeleteCurrentImage"
             >
               <DeleteOutlined />
-              <span>删除</span>
+              <span>删除本张</span>
             </a-button>
           </div>
         </div>
@@ -553,9 +553,11 @@ let videoProgressListener: ((e: Event) => void) | null = null; // 进度监听�
 const imageIndex = ref(0);
 const imageCount = ref(0);
 const currentIsImage = computed(() => !!currentVideoInfo.value?.isImagePost && imageCount.value > 0);
+// 删除单张后同 index 的内容会前移，用单调递增版本号绕过 media 接口的浏览器缓存。
+const imageVersion = ref(0);
 const imageSrc = computed(() => {
   if (!currentVideoInfo.value?.id) return '';
-  return `${import.meta.env.VITE_API_URL}api/video/media/${encodeURIComponent(currentVideoInfo.value.id)}/${imageIndex.value}`;
+  return `${import.meta.env.VITE_API_URL}api/video/media/${encodeURIComponent(currentVideoInfo.value.id)}/${imageIndex.value}?v=${imageVersion.value}`;
 });
 
 function stepImage(delta: number) {
@@ -1244,41 +1246,50 @@ const handleDelete = (record: DataItem) => {
   });
 };
 
-// 预览弹窗内永久删除当前作品（与表格行「永久删除」同一接口：删文件/记录并写入防重下名单）
-const previewDeleting = ref(false);
-const handleDeleteCurrent = () => {
+// 预览弹窗内删除图文当前这一张：仅删本地该图片，不删除整条作品、不写 aweme 防重下名单。
+const imageDeleting = ref(false);
+const handleDeleteCurrentImage = () => {
   const record = currentVideoInfo.value;
-  if (!record?.id) {
-    message.warning('视频ID不存在，无法删除');
+  if (!record?.id || !currentIsImage.value) {
+    message.warning('当前没有可删除的图片');
     return;
   }
-  if (previewDeleting.value) return;
+  if (imageDeleting.value) return;
 
+  const seq = imageIndex.value + 1;
+  const total = imageCount.value;
   Modal.confirm({
-    title: '确认永久删除',
-    content: `确定永久删除「${formatVideoTitle(record.videoTitle)}」吗？文件与记录将被删除，以后同步也不会再下载。`,
-    okText: '永久删除',
+    title: '删除这一张图片？',
+    content: `仅删除本地第 ${seq}/${total} 张，其余图片、背景音乐和作品记录都会保留；不会删除抖音原作品，也不影响其他图片。此操作不可撤销。`,
+    okText: '删除本张',
     cancelText: '取消',
     okType: 'danger',
     onOk: async () => {
-      if (previewDeleting.value) return;
-      previewDeleting.value = true;
+      if (imageDeleting.value) return;
+      imageDeleting.value = true;
       try {
-        const res = await useApiStore().DeleteVideo(record.id);
+        const res = await useApiStore().DeleteImage(record.id, imageIndex.value);
         if (res.code == 0) {
-          message.success('永久删除成功，以后不会再下载。');
-          // 移除可能残留的表格勾选，避免已删 ID 留在批量选择集合
-          selectedRowKeys.value = selectedRowKeys.value.filter((key) => String(key) !== String(record.id));
-          handleCancel();
+          const remaining = Number(res.data?.remaining ?? Math.max(imageCount.value - 1, 0));
+          message.success('已删除当前图片');
+          if (remaining <= 0) {
+            handleCancel();
+          } else {
+            imageCount.value = remaining;
+            if (imageIndex.value >= remaining) imageIndex.value = remaining - 1;
+            if (currentVideoInfo.value) currentVideoInfo.value.imageCount = remaining;
+            // index 可能不变但该位置已换成后一张，递增版本号强制重新拉取，避免命中旧图缓存。
+            imageVersion.value += 1;
+          }
           GetRecords();
         } else {
-          message.error(res.message || '永久删除失败');
+          message.error(res.message || '删除失败');
         }
       } catch (error) {
-        console.error('预览弹窗永久删除失败', error);
-        message.error('视频永久删除失败，请稍后再试');
+        console.error('预览弹窗删除单张图片失败', error);
+        message.error('图片删除失败，请稍后再试');
       } finally {
-        previewDeleting.value = false;
+        imageDeleting.value = false;
       }
     },
   });
