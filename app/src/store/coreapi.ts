@@ -413,6 +413,14 @@ export const useApiStore = defineStore('coreapi', () => {
 
     });
   }
+  //删除图文作品中的单张图片（不删除整条作品）
+  async function DeleteImage(vid: string, index: number) {
+    return http.request<any, Response<any>>('/api/video/media/delete-image/' + vid + '/' + index, 'get').then(r => {
+      return r;
+    }).finally(() => {
+
+    });
+  }
   //查询已删除
   async function GetDeleteViedos() {
     return http.request<any, Response<any>>('/api/video/vdelete/get', 'get').then(r => {
@@ -870,6 +878,7 @@ export const useApiStore = defineStore('coreapi', () => {
     OpenOrCloseSync,
     OpenOrCloseFullSync,
     ReDownViedos,
-    DeleteVideo
+    DeleteVideo,
+    DeleteImage
   };
 });
