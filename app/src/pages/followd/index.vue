@@ -37,6 +37,14 @@
         </a-button>
       </div>
     </div>
+
+    <div class="follow-kind-tabs">
+      <a-tabs v-model:value="followKind" type="line" size="small" @change="handleKindChange">
+        <a-tab-pane key="followed" :tab="`已关注 (${kindCounts.followed})`" />
+        <a-tab-pane key="manual" :tab="`非关注补录 (${kindCounts.manual})`" />
+      </a-tabs>
+    </div>
+
     <a-table class="follow-record-table" size="small" bordered row-key="id" :columns="followColumns" :data-source="currentTabData" :pagination="followPagination" :loading="loading" table-layout="fixed" :scroll="{ x: 1120 }" @change="changeFollowPage">
       <template #bodyCell="{ column, record: item }">
         <div v-if="column.key === 'author'" class="follow-author">
@@ -78,7 +86,7 @@
         <a-switch v-else-if="column.key === 'sync'" v-model:checked="item.openSync" @change="(checked) => handleSwitchChange(item, checked)" checked-children="开" un-checked-children="关" :aria-label="`${item.uperName}同步开关`" />
         <a-button v-else-if="column.key === 'action'" type="text" danger @click="handleDeleteItem(item)" :disabled="item.isSaving" title="删除博主" aria-label="删除博主"><DeleteOutlined /></a-button>
       </template>
-      <template #emptyText>暂无关注用户</template>
+      <template #emptyText>{{ followKind === 'manual' ? '暂无手动添加或回填补录的非关注作者' : '暂无关注用户' }}</template>
     </a-table>
 
     <a-modal v-model:visible="addModalVisible" title="新增非关注博主" :width="600" :confirm-loading="addFormLoading" @ok="handleAddSubmit" @cancel="handleAddCancel">
@@ -165,6 +173,7 @@ interface QuaryParam {
   openSync: boolean;
   fullSync: boolean;
   unOpen: boolean;
+  isNoFollowed: boolean;
 }
 
 interface AddForm {
@@ -181,6 +190,10 @@ interface AddForm {
 // Tab列表数据
 const tabList = ref<TabItem[]>([]);
 const activeTabKey = ref('');
+
+// 关注关系子分类：followed=抖音真实关注(IsNoFollowed=false)；manual=手动/回填反查补录的非关注(IsNoFollowed=true)
+const followKind = ref<string>('followed');
+const kindCounts = reactive({ followed: 0, manual: 0 });
 
 // 关注用户列表数据
 const followData = ref<FollowItem[]>([]);
@@ -249,6 +262,7 @@ const quaryData: UnwrapRef<QuaryParam> = reactive({
   openSync: false,
   fullSync: false,
   unOpen: false,
+  isNoFollowed: false,
 });
 
 // 生命周期 - 挂载时初始化
@@ -273,6 +287,8 @@ const initData = () => {
     } else {
       followData.value = [];
       followTotal.value = 0;
+      kindCounts.followed = 0;
+      kindCounts.manual = 0;
     }
   });
 };
@@ -347,9 +363,21 @@ async function GetFollows(isReset = false): Promise<void> {
     followData.value = (Array.isArray(response.data?.data) ? response.data.data : []).map((item: FollowItem) => ({
       ...item, isSaving: false, isEditing: false, uperId: item.uperId || item.id, isNoFollowed: item.isNoFollowed ?? false
     }));
-    if (!params.followUserName && !params.openSync && !params.fullSync && !params.unOpen) {
-      const tab = tabList.value.find(item => item.key === params.mySelfId);
-      if (tab) tab.total = total;
+
+    // 分类计数为账号级全量值（不受搜索/同步开关/当前分类影响），用于子选项卡角标。
+    const followedCount = Number(response.data?.followedTotal);
+    const manualCount = Number(response.data?.nonFollowedTotal);
+    if (Number.isFinite(followedCount)) kindCounts.followed = followedCount;
+    if (Number.isFinite(manualCount)) kindCounts.manual = manualCount;
+
+    // 账号角标固定展示真实关注数：优先用独立计数；旧后端无该字段时，回退到无筛选的关注列表 total。
+    const tab = tabList.value.find(item => item.key === params.mySelfId);
+    if (tab) {
+      if (Number.isFinite(followedCount)) {
+        tab.total = followedCount;
+      } else if (!params.followUserName && !params.openSync && !params.fullSync && !params.unOpen && !params.isNoFollowed) {
+        tab.total = total;
+      }
     }
   } catch (error: any) {
     if (requestId === followRequestId) message.error(error?.message || '获取关注列表失败，请重试');
@@ -382,7 +410,7 @@ const handleSearch = () => {
   GetFollows(true);
 };
 
-// Tab 切换。
+// 账号 Tab 切换。
 // a-tabs 的 v-model 可能先更新 activeTabKey 再触发 change，不能用“值相同”提前 return。
 const handleTabChange = (key: string) => {
   activeTabKey.value = key;
@@ -390,8 +418,23 @@ const handleTabChange = (key: string) => {
   searchInputVisible.value = true;
   quaryData.followUserName = null;
 
+  // 切换账号后子分类回到“已关注”，并清掉上一账号的分类计数避免闪烁。
+  followKind.value = 'followed';
+  quaryData.isNoFollowed = false;
+  kindCounts.followed = 0;
+  kindCounts.manual = 0;
+
   resetPagingState();
   GetFollows(true);
+};
+
+// 已关注 / 非关注补录 子选项卡切换：保留搜索词与同步开关，仅切换关注关系过滤并回到第一页。
+const handleKindChange = (key: string | number) => {
+  const kind = String(key) === 'manual' ? 'manual' : 'followed';
+  followKind.value = kind;
+  quaryData.isNoFollowed = kind === 'manual';
+  resetPagingState();
+  void GetFollows(true);
 };
 
 // 计算当前Tab的用户数据
@@ -569,15 +612,11 @@ const handleAddSubmit = () => {
           if (res.code === 0) {
             message.success('新增非关注博主成功！');
             addModalVisible.value = false;
-            // 重新加载数据
+            // 新增记录固定 IsNoFollowed=true，切到“非关注补录”分类并回到第一页，确保用户能立即看到。
+            followKind.value = 'manual';
+            quaryData.isNoFollowed = true;
             quaryData.pageIndex = 1;
             GetFollows(true);
-
-            // 更新Tab总数
-            const tabIndex = tabList.value.findIndex((tab) => tab.key === activeTabKey.value);
-            if (tabIndex !== -1) {
-              tabList.value[tabIndex].total = (tabList.value[tabIndex].total || 0) + 1;
-            }
           } else {
             message.error('新增失败：' + (res.message || '未知错误'));
           }
@@ -663,8 +702,22 @@ const goDouyinUp = (item: FollowItem) => {
   justify-content: space-between;
   align-items: center;
   gap: 16px;
-  margin-bottom: 24px;
+  margin-bottom: 12px;
   flex-wrap: wrap;
+}
+
+/* 已关注 / 非关注补录 二级选项卡：紧贴工具栏与表格，弱化导航下边距 */
+.follow-kind-tabs {
+  margin: 0 0 8px;
+}
+
+.follow-kind-tabs :deep(.ant-tabs-nav) {
+  margin-bottom: 8px;
+}
+
+.follow-kind-tabs :deep(.ant-tabs-tab) {
+  padding: 8px 4px !important;
+  font-size: 14px;
 }
 
 .tab-wrapper {
