@@ -53,6 +53,12 @@ namespace dy.net.service
             return await _followRepository.GetPagedAsync(dto);
         }
 
+        /// <summary>按账号统计真实关注 / 非关注补录两类总数（不受搜索与同步开关影响）。</summary>
+        public async Task<(int FollowedTotal, int NonFollowedTotal)> GetKindCountsAsync(string mySelfId)
+        {
+            return await _followRepository.GetKindCountsAsync(mySelfId);
+        }
+
         /// <summary>
         /// 获取所有手动添加的非关注者
         /// </summary>
