@@ -491,13 +491,13 @@ namespace dy.net.service
             });
         }
 
-        /// <summary>按绝对路径（忽略大小写/斜杠差异）判断两个文件引用是否同一文件。</summary>
+        /// <summary>按物理文件身份（绝对路径规范化 + favorite/uper 同源别名归一）判断两个引用是否同一文件。</summary>
         private static bool SameFilePath(string a, string b)
         {
             if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
             try
             {
-                return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+                return string.Equals(CanonicalFileKey(a), CanonicalFileKey(b), StringComparison.OrdinalIgnoreCase);
             }
             catch
             {
@@ -1088,14 +1088,28 @@ namespace dy.net.service
                 if (existingById.TryGetValue(g.AwemeId, out var rec))
                 {
                     var saved = ParseSavedFiles(rec);
-                    var alive = saved.Where(File.Exists).ToHashSet(StringComparer.Ordinal);
-                    if (!string.IsNullOrWhiteSpace(rec.VideoSavePath) && File.Exists(rec.VideoSavePath))
-                        alive.Add(rec.VideoSavePath);
-                    foreach (var f in g.Files) alive.Add(f);
 
-                    var aliveList = alive.OrderBy(x => x, StringComparer.Ordinal).ToList();
+                    // 主路径 + 清单 + 磁盘扫描组合并，统一做存在性与同源挂载别名去重，
+                    // 避免 favorite/uper 双 bind 把同一批文件重复并入 SavedFiles、FileSize 与图文张数翻倍。
+                    var candidates = new List<string>(saved);
+                    if (!string.IsNullOrWhiteSpace(rec.VideoSavePath))
+                        candidates.Add(rec.VideoSavePath);
+                    if (g.Files != null)
+                        candidates.AddRange(g.Files);
+
+                    var aliveList = DistinctExistingFiles(candidates)
+                        .OrderBy(x => x, StringComparer.Ordinal).ToList();
+
+                    var savedCanonical = new HashSet<string>(
+                        saved.Where(File.Exists).Select(CanonicalFileKey),
+                        StringComparer.OrdinalIgnoreCase);
+                    var aliveCanonical = new HashSet<string>(
+                        aliveList.Select(CanonicalFileKey),
+                        StringComparer.OrdinalIgnoreCase);
+
                     var changed = aliveList.Count != saved.Count
-                        || saved.Any(s => !alive.Contains(s))
+                        || saved.Any(s => !File.Exists(s))
+                        || !aliveCanonical.SetEquals(savedCanonical)
                         || rec.OnlyImgOrOnlyMp3 != g.IsImagePost;
 
                     // 作者名只存昵称，账号单独存 AuthorId；整串「昵称@账号」拆分修正
@@ -1240,17 +1254,67 @@ namespace dy.net.service
             catch { return new List<string>(); }
         }
 
+        /// <summary>
+        /// 存储挂载别名表（进程内缓存）：生产 /app/favorite 与 /app/uper 是同一宿主目录的两个 bind，
+        /// 仅按路径字符串去重会把同一物理文件算成两份。挂载关系运行期不变，无需每次读 /proc/mountinfo。
+        /// </summary>
+        private static readonly Lazy<StorageAliasMap> StorageAliases = new(() =>
+        {
+            try { return StorageAliasMap.FromProc(); }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "初始化存储挂载别名表失败，按无别名处理");
+                return StorageAliasMap.Empty;
+            }
+        });
+
+        /// <summary>
+        /// 计算文件的物理身份键：绝对路径规范化 + favorite/uper 等同源挂载前缀归一。
+        /// 仅用于内存去重/比较；无法规范化时退化为反斜杠归一后的原串。
+        /// </summary>
+        private static string CanonicalFileKey(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+            try
+            {
+                return StorageAliases.Value.ToCanonical(Path.GetFullPath(path));
+            }
+            catch
+            {
+                return path.Replace('\\', '/');
+            }
+        }
+
+        /// <summary>
+        /// 过滤出磁盘上真实存在的文件，并按“同一物理文件”去重（同源挂载别名、斜杠/相对路径差异）。
+        /// 保留首次出现的稳定顺序（调用方按主路径优先、清单顺序传入），返回规范化后的可访问路径。
+        /// </summary>
+        private static List<string> DistinctExistingFiles(IEnumerable<string> files)
+        {
+            var result = new List<string>();
+            if (files == null) return result;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in files)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+
+                var key = CanonicalFileKey(raw);
+                var accessPath = !string.IsNullOrEmpty(key) ? key : raw;
+                if (!File.Exists(accessPath)) continue;
+                if (seen.Add(key)) result.Add(accessPath);
+            }
+            return result;
+        }
+
         private static List<string> AliveFiles(DouyinVideo v)
         {
-            var list = new List<string>();
-            if (!string.IsNullOrWhiteSpace(v.VideoSavePath) && File.Exists(v.VideoSavePath))
-                list.Add(v.VideoSavePath);
-            foreach (var f in ParseSavedFiles(v))
-            {
-                if (!string.IsNullOrWhiteSpace(f) && File.Exists(f) && !list.Contains(f))
-                    list.Add(f);
-            }
-            return list;
+            // 主路径优先，其次 SavedFiles 清单；DistinctExistingFiles 统一做存在性与同源别名去重。
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(v.VideoSavePath))
+                candidates.Add(v.VideoSavePath);
+            candidates.AddRange(ParseSavedFiles(v));
+            return DistinctExistingFiles(candidates);
         }
 
         /// <summary>
