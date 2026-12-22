@@ -1,5 +1,5 @@
 <template>
-  <div class="dept-user-card-container">
+  <div ref="rootRef" class="dept-user-card-container">
     <!-- 搜索框 + Tab导航 同一行布局 -->
     <div class="search-tab-container">
       <div class="tab-wrapper">
@@ -122,7 +122,7 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, computed, onMounted, onUnmounted, UnwrapRef, reactive, nextTick, Ref } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch, UnwrapRef, reactive, nextTick, Ref } from 'vue';
 import { message, Spin, Empty, Tooltip, Modal, Form, FormInstance, Popconfirm } from 'ant-design-vue';
 import { useApiStore } from '@/store';
 import AuthorAutocomplete from '@/components/AuthorAutocomplete.vue';
@@ -187,12 +187,48 @@ interface AddForm {
   douyinNo: string;
 }
 
+// 会话级浏览状态：从博主跳转同步记录后点标签/浏览器返回，或刷新页面时，
+// 关注页组件会因 cacheable=false 被重建，用 sessionStorage 恢复原账号、分类、搜索与页码。
+const FOLLOW_VIEW_STATE_KEY = 'dysync:follow:view-state:v1';
+const FOLLOW_SCROLL_KEY = 'dysync:follow:scroll-top';
+
+interface FollowViewState {
+  activeTabKey?: string;
+  followKind?: string;
+  searchInputVisible?: boolean;
+  followUserName?: string | null;
+  pageIndex?: number;
+  pageSize?: number;
+  openSync?: boolean;
+  fullSync?: boolean;
+  unOpen?: boolean;
+}
+
+const loadFollowViewState = (): FollowViewState => {
+  try {
+    const raw = sessionStorage.getItem(FOLLOW_VIEW_STATE_KEY);
+    return raw ? (JSON.parse(raw) as FollowViewState) : {};
+  } catch {
+    return {};
+  }
+};
+
+const persistedView = loadFollowViewState();
+const normalizePageSize = (size: unknown): number => {
+  const n = Number(size);
+  return [10, 20, 50, 100].includes(n) ? n : 10;
+};
+const normalizePageIndex = (index: unknown): number => {
+  const n = Math.floor(Number(index));
+  return Number.isFinite(n) && n > 0 ? n : 1;
+};
+
 // Tab列表数据
 const tabList = ref<TabItem[]>([]);
-const activeTabKey = ref('');
+const activeTabKey = ref(persistedView.activeTabKey || '');
 
 // 关注关系子分类：followed=抖音真实关注(IsNoFollowed=false)；manual=手动/回填反查补录的非关注(IsNoFollowed=true)
-const followKind = ref<string>('followed');
+const followKind = ref<string>(persistedView.followKind === 'manual' ? 'manual' : 'followed');
 const kindCounts = reactive({ followed: 0, manual: 0 });
 
 // 关注用户列表数据
@@ -200,7 +236,7 @@ const followData = ref<FollowItem[]>([]);
 
 // 状态变量
 const loading = ref(false);
-const searchInputVisible = ref(true);
+const searchInputVisible = ref(persistedView.searchInputVisible ?? true);
 const searchInputRef = ref<{ focus: () => void } | null>(null);
 const isSyncDisabled = ref(false);
 const isAddDisabled = ref(false);
@@ -255,18 +291,89 @@ const addFormErrors = ref({
 
 // 搜索参数
 const quaryData: UnwrapRef<QuaryParam> = reactive({
-  pageIndex: 1,
-  pageSize: 10,
-  followUserName: null,
+  pageIndex: normalizePageIndex(persistedView.pageIndex),
+  pageSize: normalizePageSize(persistedView.pageSize),
+  followUserName: persistedView.followUserName ?? null,
   mySelfId: '',
-  openSync: false,
-  fullSync: false,
-  unOpen: false,
-  isNoFollowed: false,
+  openSync: persistedView.openSync === true,
+  fullSync: persistedView.fullSync === true,
+  unOpen: persistedView.unOpen === true,
+  isNoFollowed: followKind.value === 'manual',
 });
+
+// 根节点引用，用于定位实际滚动容器并恢复滚动位置。
+const rootRef = ref<HTMLElement | null>(null);
+let pendingScrollRestore = true;
+
+const findScrollContainer = (el: HTMLElement | null): HTMLElement => {
+  let node = el?.parentElement ?? null;
+  while (node) {
+    const overflowY = window.getComputedStyle(node).overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight + 1) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement;
+};
+
+const persistScrollTop = () => {
+  try {
+    const scroller = findScrollContainer(rootRef.value);
+    sessionStorage.setItem(FOLLOW_SCROLL_KEY, String(scroller.scrollTop || 0));
+  } catch {
+    /* 会话存储不可用时忽略 */
+  }
+};
+
+// 首次按恢复的页码渲染完成后恢复离开前的滚动位置；仅恢复一次，避免后续翻页/搜索被强制拉回。
+const restoreScrollTopOnce = async () => {
+  if (!pendingScrollRestore) return;
+  pendingScrollRestore = false;
+  let top = 0;
+  try {
+    top = Number(sessionStorage.getItem(FOLLOW_SCROLL_KEY)) || 0;
+  } catch {
+    top = 0;
+  }
+  if (top <= 0) return;
+  await nextTick();
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      findScrollContainer(rootRef.value).scrollTo({ top });
+    });
+  });
+};
+
+// 账号/分类/搜索/分页/筛选开关等任意变化都落到会话存储，组件重建后可完整恢复。
+const saveFollowViewState = () => {
+  try {
+    const state: FollowViewState = {
+      activeTabKey: activeTabKey.value,
+      followKind: followKind.value,
+      searchInputVisible: searchInputVisible.value,
+      followUserName: quaryData.followUserName,
+      pageIndex: quaryData.pageIndex,
+      pageSize: quaryData.pageSize,
+      openSync: quaryData.openSync,
+      fullSync: quaryData.fullSync,
+      unOpen: quaryData.unOpen,
+    };
+    sessionStorage.setItem(FOLLOW_VIEW_STATE_KEY, JSON.stringify(state));
+  } catch {
+    /* 会话存储不可用时忽略 */
+  }
+};
+
+watch(
+  [activeTabKey, followKind, searchInputVisible, quaryData],
+  saveFollowViewState,
+  { deep: true }
+);
 
 // 生命周期 - 挂载时初始化
 onMounted(() => { initData(); });
+onBeforeUnmount(persistScrollTop);
 onUnmounted(() => { followRequestId++; });
 const onSyncFilterChange = () => { resetPagingState(); void GetFollows(true); };
 
@@ -277,13 +384,13 @@ const resetPagingState = () => {
 
 // 初始化数据（统一入口，避免循环）
 const initData = () => {
-  resetPagingState();
-
+  // 注意：不能在这里重置页码，否则会覆盖从会话存储恢复的浏览位置；
+  // 主动搜索/切 Tab/翻页等操作各自会显式调用 resetPagingState。
   GetCookies().then(() => {
-    // Cookie 获取成功后，直接加载当前 Tab 数据。
+    // Cookie 获取成功后，直接加载当前 Tab 数据（保留恢复的页码与筛选）。
     if (activeTabKey.value) {
       quaryData.mySelfId = activeTabKey.value;
-      GetFollows(true);
+      GetFollows();
     } else {
       followData.value = [];
       followTotal.value = 0;
@@ -379,6 +486,9 @@ async function GetFollows(isReset = false): Promise<void> {
         tab.total = total;
       }
     }
+
+    // 首次按恢复条件加载完成后，回到离开前的滚动位置。
+    await restoreScrollTopOnce();
   } catch (error: any) {
     if (requestId === followRequestId) message.error(error?.message || '获取关注列表失败，请重试');
   } finally {
