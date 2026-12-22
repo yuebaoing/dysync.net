@@ -1262,6 +1262,51 @@ namespace dy.net.service
         private static List<string> VideoFiles(DouyinVideo v)
             => AliveFiles(v).Where(IsVideoFile).ToList();
 
+        private static readonly HashSet<string> AudioExts = new(StringComparer.OrdinalIgnoreCase)
+        { ".mp3", ".m4a", ".aac" };
+
+        private static bool IsAudioFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            return AudioExts.Contains(Path.GetExtension(path));
+        }
+
+        /// <summary>
+        /// 图文背景音乐：优先取清单内存活音频（下载时与图片同基名落盘并写入 SavedFiles）；
+        /// 磁盘对账重建导致清单不含音频时，回退到主图所在目录按作品基名匹配。
+        /// </summary>
+        public string GetAudioFile(DouyinVideo v)
+        {
+            if (v == null) return null;
+
+            var fromList = AliveFiles(v).FirstOrDefault(IsAudioFile);
+            if (fromList != null) return fromList;
+
+            var primary = v.VideoSavePath;
+            if (string.IsNullOrWhiteSpace(primary)) return null;
+            var dir = Path.GetDirectoryName(primary);
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return null;
+
+            var primaryStem = StripTrailingIndexSuffix(Path.GetFileNameWithoutExtension(primary));
+            List<string> audios;
+            try { audios = Directory.EnumerateFiles(dir).Where(IsAudioFile).ToList(); }
+            catch { return null; }
+            if (audios.Count == 0) return null;
+
+            return audios.FirstOrDefault(a =>
+                       string.Equals(StripTrailingIndexSuffix(Path.GetFileNameWithoutExtension(a)),
+                                     primaryStem, StringComparison.OrdinalIgnoreCase))
+                   ?? audios[0];
+        }
+
+        /// <summary>去掉多图文件名末尾的 _001 / _1 序号，得到作品基名。</summary>
+        private static string StripTrailingIndexSuffix(string stem)
+        {
+            if (string.IsNullOrWhiteSpace(stem)) return stem;
+            var m = System.Text.RegularExpressions.Regex.Match(stem, @"^(?<base>.+?)[#_]\d{1,4}$");
+            return m.Success ? m.Groups["base"].Value : stem;
+        }
+
         /// <summary>图文原图：存活图片中排除 poster 派生封面。</summary>
         private static List<string> RealImageFiles(DouyinVideo v)
             => AliveFiles(v).Where(IsImageFile).Where(f => !IsPosterFile(f)).ToList();
