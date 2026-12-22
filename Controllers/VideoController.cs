@@ -871,6 +871,28 @@ namespace dy.net.Controllers
         }
 
         /// <summary>
+        /// 删除图文作品中的单张本地图片（仅当前这一张，不删除整条作品，也不写防重下名单）。
+        /// </summary>
+        /// <param name="vid">作品记录Id</param>
+        /// <param name="index">图片序号（与 media/{vid}/{index} 同序，从 0 开始）</param>
+        [HttpGet("media/delete-image/{vid}/{index}")]
+        public async Task<IActionResult> DeleteMediaImage([FromRoute] string vid, [FromRoute] int index)
+        {
+            if (string.IsNullOrWhiteSpace(vid))
+            {
+                return ApiResult.Fail("参数错误");
+            }
+
+            var (ok, message, remaining) = await douyinVideoService.DeleteImageAsync(vid, index);
+            if (!ok)
+            {
+                return ApiResult.Fail(message);
+            }
+
+            return ApiResult.Success(new { remaining });
+        }
+
+        /// <summary>
         /// 查询已删除视频列表
         /// </summary>
         /// <returns></returns>
