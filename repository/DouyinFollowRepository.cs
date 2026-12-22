@@ -48,11 +48,29 @@ namespace dy.net.repository
                 .WhereIF(!string.IsNullOrWhiteSpace(dto.FollowUserName), x => x.UperName.Contains(dto.FollowUserName) || x.DouyinNo.Contains(dto.FollowUserName))
                 .WhereIF(dto.UnOpen, x => !x.OpenSync && !x.FullSync)
                 .WhereIF(!dto.UnOpen && dto.OpenSync, x => x.OpenSync)
-                .WhereIF(!dto.UnOpen && dto.FullSync, x => x.OpenSync && x.FullSync);
+                .WhereIF(!dto.UnOpen && dto.FullSync, x => x.OpenSync && x.FullSync)
+                .WhereIF(dto.IsNoFollowed.HasValue, x => x.IsNoFollowed == dto.IsNoFollowed.Value);
                 //.WhereIF(!dto.OpenSync, x => !x.OpenSync && !x.FullSync);
             var totalCount = await where.CountAsync();
             var list = await where.OrderByDescending(x => x.OpenSync).OrderByDescending(x => x.LastSyncTime).OrderByDescending(x => x.Id).Skip((dto.PageIndex - 1) * dto.PageSize).Take(dto.PageSize).ToListAsync();
             return (list, totalCount);
+        }
+
+        /// <summary>
+        /// 按账号统计真实关注（IsNoFollowed=0）与补录/手动非关注（IsNoFollowed=1）总数，
+        /// 不受列表搜索词与同步开关筛选影响，用于前端分类选项卡角标。
+        /// </summary>
+        public async Task<(int FollowedTotal, int NonFollowedTotal)> GetKindCountsAsync(string mySelfId)
+        {
+            if (string.IsNullOrWhiteSpace(mySelfId)) return (0, 0);
+
+            int followed = await Db.Queryable<DouyinFollowed>()
+                .Where(x => x.mySelfId == mySelfId && !x.IsNoFollowed)
+                .CountAsync();
+            int nonFollowed = await Db.Queryable<DouyinFollowed>()
+                .Where(x => x.mySelfId == mySelfId && x.IsNoFollowed)
+                .CountAsync();
+            return (followed, nonFollowed);
         }
 
 
