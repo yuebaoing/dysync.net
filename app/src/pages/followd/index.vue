@@ -3,7 +3,7 @@
     <!-- 搜索框 + Tab导航 同一行布局 -->
     <div class="search-tab-container">
       <div class="tab-wrapper">
-        <a-tabs v-model:value="activeTabKey" type="line" class="custom-tabs" @change="handleTabChange">
+        <a-tabs v-model:activeKey="activeTabKey" type="line" class="custom-tabs" @change="handleTabChange">
           <a-tab-pane v-for="tab in tabList" :key="tab.key" :tab="`${tab.name}(${tab.total || 0})`" />
         </a-tabs>
       </div>
@@ -39,7 +39,7 @@
     </div>
 
     <div class="follow-kind-tabs">
-      <a-tabs v-model:value="followKind" type="line" size="small" @change="handleKindChange">
+      <a-tabs v-model:activeKey="followKind" type="line" size="small" @change="handleKindChange">
         <a-tab-pane key="followed" :tab="`已关注 (${kindCounts.followed})`" />
         <a-tab-pane key="manual" :tab="`非关注补录 (${kindCounts.manual})`" />
       </a-tabs>
