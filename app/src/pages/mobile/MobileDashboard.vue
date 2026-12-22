@@ -475,6 +475,41 @@
                 ></button>
               </div>
             </template>
+            <audio
+              ref="audioPlayerRef"
+              :src="audioSrc"
+              loop
+              preload="auto"
+              playsinline
+              @loadeddata="onAudioLoaded"
+              @canplay="onAudioLoaded"
+              @error="onAudioError"
+              @play="audioPlaying = true"
+              @pause="audioPlaying = false"
+            ></audio>
+            <button
+              v-if="audioAvailable"
+              type="button"
+              class="img-audio-btn"
+              :class="{ 'is-paused': !audioPlaying, 'need-gesture': audioNeedGesture }"
+              :aria-label="audioPlaying ? '暂停背景音乐' : '播放背景音乐'"
+              @click.stop="toggleAudio"
+            >
+              <svg v-if="audioPlaying" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                <path d="M4 9v6h4l5 5V4L8 9H4z" />
+                <path d="M16.5 12a3.5 3.5 0 0 0-2-3.16v6.32A3.5 3.5 0 0 0 16.5 12z" />
+                <path d="M14.5 3.23v2.06a7 7 0 0 1 0 13.42v2.06a9 9 0 0 0 0-17.54z" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                <path d="M4 9v6h4l5 5V4L8 9H4z" />
+                <path d="M16 9l5 5m0-5l-5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none" />
+              </svg>
+            </button>
+            <span
+              v-if="audioAvailable && audioNeedGesture"
+              class="img-audio-tip"
+              @click.stop="toggleAudio"
+            >点按播放声音</span>
           </div>
           <div v-else class="video-player-wrapper">
             <video ref="videoPlayerRef" class="video-player" controls autoplay playsinline :src="videoPlayUrl" @error="handleVideoError" @pause="onVideoPause" @play="onVideoPlay" width="100%" height="100%" preload="auto" @loadedmetadata="handleVideoLoadedMetadata">
@@ -632,6 +667,60 @@ function onImgTouchEnd(e: TouchEvent) {
   if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy)) return;
   stepImage(dx < 0 ? 1 : -1);
 }
+
+// 图文背景音乐：本地音频由后端 /api/video/audio/{id} 提供；老作品无音频时端点 404，静默隐藏入口
+const audioPlayerRef = ref<HTMLAudioElement | null>(null);
+const audioSrc = ref('');
+const audioAvailable = ref(false);
+const audioPlaying = ref(false);
+const audioNeedGesture = ref(false);
+
+function onAudioLoaded() {
+  if (audioSrc.value) audioAvailable.value = true;
+}
+
+function onAudioError() {
+  // 关闭弹窗清空 src 时浏览器也会触发 error，弹窗已关闭或地址为空时忽略
+  if (!showVideoPlayer.value || !audioSrc.value) return;
+  audioAvailable.value = false;
+  audioPlaying.value = false;
+  audioNeedGesture.value = false;
+}
+
+function tryAutoplayAudio() {
+  const el = audioPlayerRef.value;
+  if (!el || !audioSrc.value) return;
+  el.play()
+    .then(() => { audioNeedGesture.value = false; })
+    .catch(() => {
+      // 安卓 WebView/浏览器自动播放策略拦截时，显示“点按播放声音”，由用户手势触发
+      audioNeedGesture.value = true;
+    });
+}
+
+function toggleAudio() {
+  const el = audioPlayerRef.value;
+  if (!el || !audioAvailable.value) return;
+  if (el.paused) {
+    el.play()
+      .then(() => { audioNeedGesture.value = false; })
+      .catch(() => { audioNeedGesture.value = true; });
+  } else {
+    el.pause();
+  }
+}
+
+function stopAudio() {
+  const el = audioPlayerRef.value;
+  if (el) {
+    el.pause();
+    try { el.currentTime = 0; } catch { /* 尚未加载时设置 currentTime 可能抛错，忽略 */ }
+  }
+  audioSrc.value = '';
+  audioAvailable.value = false;
+  audioPlaying.value = false;
+  audioNeedGesture.value = false;
+}
 const normalizeLogType = (type?: string): string => {
   const value = String(type ?? '')
     .trim()
@@ -751,6 +840,7 @@ onUnmounted(() => {
   }
   stopBackfillPolling();
   stopFixExtPolling();
+  stopAudio();
 });
 
 // 监听关注Tab切换，初始化数据
@@ -1148,15 +1238,19 @@ const fallbackCopyTextToClipboard = (text: string) => {
   }
   document.body.removeChild(textArea);
 };
-const openVideoPlayer = (video: TopVideoItem) => {
+const openVideoPlayer = async (video: TopVideoItem) => {
   if (!video.id) return message.warn('视频ID不存在');
+  stopAudio();
   currentVideo.value = video;
   imageIndex.value = 0;
   showVideoPlayer.value = true;
-  // 图文图片集走图片轮播，不加载视频流
+  // 图文图片集走图片轮播，不加载视频流；背景音乐走独立音频端点
   if (video.isImagePost) {
     videoLoading.value = false;
     videoError.value = false;
+    audioSrc.value = `${import.meta.env.VITE_API_URL}api/video/audio/${encodeURIComponent(video.id)}?t=${Date.now()}`;
+    await nextTick();
+    tryAutoplayAudio();
     return;
   }
   loadVideo(video).then(() => {
@@ -1185,6 +1279,7 @@ const closeVideoPlayer = () => {
   isVideoPaused.value = false;
   imageIndex.value = 0;
   videoPlayerRef.value?.pause();
+  stopAudio();
 };
 const handleVideoError = () => {
   // 关闭弹窗清空 src 时浏览器也会触发 error，弹窗已关闭或地址为空时忽略
@@ -2411,6 +2506,49 @@ html.dark-mode .enable-sync-label {
   padding: 3px 8px;
   border-radius: 10px;
   z-index: 5;
+}
+.img-audio-btn {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 6;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background-color: rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+.img-audio-btn.is-paused {
+  background-color: rgba(0, 0, 0, 0.6);
+}
+.img-audio-btn.need-gesture {
+  animation: img-audio-pulse 1.4s ease-in-out infinite;
+}
+@keyframes img-audio-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.35); }
+  50% { box-shadow: 0 0 0 9px rgba(255, 255, 255, 0); }
+}
+.img-audio-tip {
+  position: absolute;
+  top: 17px;
+  left: 58px;
+  z-index: 6;
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  background-color: rgba(0, 0, 0, 0.6);
+  padding: 9px 11px;
+  border-radius: 14px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
 .img-dots {
   position: absolute;
