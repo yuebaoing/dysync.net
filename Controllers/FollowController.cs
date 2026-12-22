@@ -36,13 +36,16 @@ namespace dy.net.Controllers
                 return ApiResult.Success(new { });
             }
             var (list, totalCount) = await _douyinFollowService.GetPagedAsync(dto);
+            var (followedTotal, nonFollowedTotal) = await _douyinFollowService.GetKindCountsAsync(dto.MySelfId);
 
             return ApiResult.Success(new
             {
                 data = list,
                 total = totalCount,
                 pageIndex = dto.PageIndex,
-                pageSize = dto.PageSize
+                pageSize = dto.PageSize,
+                followedTotal,
+                nonFollowedTotal
             });
         }
         /// <summary>
