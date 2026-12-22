@@ -421,6 +421,91 @@ namespace dy.net.service
         }
 
         /// <summary>
+        /// 删除图文作品中的单张本地图片：只删该图片文件并修正清单/主路径/封面引用，
+        /// 不删除作品记录、不写 aweme 级防重下名单，其余图片、音频、poster 与合成视频保留。
+        /// 返回删除后剩余的真实图片数。
+        /// </summary>
+        public async Task<(bool Ok, string Message, int Remaining)> DeleteImageAsync(string id, int index)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return (false, "参数错误：缺少作品Id", 0);
+
+            return await WithVideoMutationLockAsync(async () =>
+            {
+                var video = await _dyCollectVideoRepository.GetByIdAsync(id);
+                if (video == null) return (false, "作品不存在或已被删除", 0);
+
+                // 与 GetImageFilesAsync / GET media 完全同序，保证 index 指向当前查看的同一张图。
+                var images = RealImageFiles(video);
+                if (images.Count == 0) return (false, "该作品没有可删除的图片", 0);
+                if (index < 0 || index >= images.Count) return (false, "图片序号无效", images.Count);
+
+                var target = images[index];
+                try
+                {
+                    var safePath = UserPathGuard.ValidateFile(target, "图片文件路径", mustExist: false);
+                    if (File.Exists(safePath))
+                    {
+                        File.Delete(safePath);
+                        Log.Information("图文单张删除成功：VideoId={VideoId}, Index={Index}, Path={Path}", id, index, safePath);
+                    }
+                    else
+                    {
+                        Log.Warning("图文单张删除时文件已不存在，仅清理清单引用：Path={Path}", safePath);
+                    }
+                }
+                catch (UserPathException ex)
+                {
+                    Log.Warning("跳过不在授权目录内的图片删除：{Reason}", ex.Message);
+                    return (false, "图片路径不在允许访问的目录内", images.Count);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Log.Error(ex, "图文单张删除失败：VideoId={VideoId}, Path={Path}", id, target);
+                    return (false, "图片文件被占用或无权限删除", images.Count);
+                }
+
+                // 删盘后按存活文件重建清单（与磁盘对账同口径）；音频、poster、合成视频等非图片文件均保留。
+                var alive = AliveFiles(video);
+                var remainingImages = alive.Where(IsImageFile).Where(f => !IsPosterFile(f)).ToList();
+
+                video.SavedFiles = JsonConvert.SerializeObject(alive);
+                // 全部文件都删光时保留原主路径字符串占位：VideoSavePath 为空会让后续整条删除/重下流程跳过该记录。
+                video.VideoSavePath = PickPrimaryFile(alive) ?? target;
+
+                // 封面字段若正是被删图片，则改指剩余首图；已无真实图片时清空，避免封面持续 404。
+                if (!string.IsNullOrWhiteSpace(video.VideoCoverSavePath)
+                    && SameFilePath(video.VideoCoverSavePath, target))
+                {
+                    video.VideoCoverSavePath = remainingImages.FirstOrDefault();
+                }
+
+                var updated = await _dyCollectVideoRepository.UpdateAsync(video);
+                if (!updated)
+                {
+                    Log.Error("图文单张删除后清单更新失败：VideoId={VideoId}", id);
+                    return (false, "图片文件已删除，但数据库清单更新失败，请刷新核对", remainingImages.Count);
+                }
+
+                return (true, "删除成功", remainingImages.Count);
+            });
+        }
+
+        /// <summary>按绝对路径（忽略大小写/斜杠差异）判断两个文件引用是否同一文件。</summary>
+        private static bool SameFilePath(string a, string b)
+        {
+            if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+            try
+            {
+                return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        /// <summary>
         /// 从磁盘作者目录的「信息.txt」解析作者资料；取不到记录或目录时返回全空 DTO。
         /// 仅负责磁盘信息，头像/企业认证等缺失项由调用方用关注表兜底。
         /// </summary>
