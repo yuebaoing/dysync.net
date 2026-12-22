@@ -358,6 +358,43 @@ namespace dy.net.Controllers
             }
         }
 
+        /// <summary>
+        /// 图文作品背景音乐：按记录 id 返回本地音频（支持 Range，便于循环/拖动）。
+        /// 无音频时 404，前端静默隐藏喇叭，不弹错误。
+        /// </summary>
+        [AllowAnonymous]
+        [HttpGet("audio/{vid}")]
+        public async Task<IActionResult> GetAudio(string vid)
+        {
+            var video = await douyinVideoService.GetById(vid);
+            if (video == null) return NotFound();
+
+            var path = douyinVideoService.GetAudioFile(video);
+            if (string.IsNullOrWhiteSpace(path) || !System.IO.File.Exists(path)) return NotFound();
+
+            try
+            {
+                var safePath = UserPathGuard.ValidateFile(path, "音频文件路径");
+                Response.Headers["Cache-Control"] = "private, max-age=86400";
+                return PhysicalFile(safePath, GetAudioContentType(safePath), enableRangeProcessing: true);
+            }
+            catch (UserPathException)
+            {
+                return NotFound();
+            }
+        }
+
+        private static string GetAudioContentType(string path)
+        {
+            var ext = System.IO.Path.GetExtension(path)?.ToLowerInvariant();
+            return ext switch
+            {
+                ".m4a" => "audio/mp4",
+                ".aac" => "audio/aac",
+                _ => "audio/mpeg"
+            };
+        }
+
         private IActionResult LocalImageOrRedirect(string localPath, string remoteUrl)
         {
             if (!string.IsNullOrWhiteSpace(localPath))
