@@ -1770,6 +1770,75 @@ namespace dy.net.job
                 // 回写作品发布时间（mtime + 图片 EXIF + Live 视频 mvhd）
                 ApplyMediaTime(item, savedFiles);
 
+                // 图文背景音乐（抖音图文通常配 BGM）：与图片同基名落盘并计入 SavedFiles，
+                // 供看板图文播放器循环播放。音频是附加产物，任何失败只记日志，不影响图片入库。
+                string audioPath = null;
+                try
+                {
+                    var musicUrl = item.Music?.PlayUrl?.UrlList?
+                        .FirstOrDefault(u => !string.IsNullOrWhiteSpace(u));
+                    if (!string.IsNullOrWhiteSpace(musicUrl))
+                    {
+                        var audioExtSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                        { ".mp3", ".m4a", ".aac" };
+
+                        var existedAudio = savedFiles.FirstOrDefault(f => audioExtSet.Contains(Path.GetExtension(f)));
+                        if (string.IsNullOrWhiteSpace(existedAudio))
+                        {
+                            existedAudio = new[] { ".mp3", ".m4a", ".aac" }
+                                .Select(ext => Path.Combine(folder, baseName + ext))
+                                .FirstOrDefault(File.Exists);
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(existedAudio) && File.Exists(existedAudio))
+                        {
+                            audioPath = existedAudio;
+                        }
+                        else
+                        {
+                            var audioTarget = Path.Combine(folder, $"{baseName}.mp3");
+                            var (audioOk, audioActual) = await douyinHttpClientService
+                                .DownloadAsync(musicUrl, audioTarget, cookie.Cookies);
+                            var downloadedAudio = !string.IsNullOrWhiteSpace(audioActual) ? audioActual : audioTarget;
+
+                            if (audioOk && File.Exists(downloadedAudio) && new FileInfo(downloadedAudio).Length > 0)
+                            {
+                                // 抖音音乐实际容器可能是 m4a/mp4；音乐接口返回的 mp4 实为音频，
+                                // 统一规范成 .m4a，避免被图文扫描/播放逻辑误判为 Live 视频。
+                                if (string.Equals(Path.GetExtension(downloadedAudio), ".mp4", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    var m4aPath = Path.ChangeExtension(downloadedAudio, ".m4a");
+                                    if (File.Exists(m4aPath)) File.Delete(m4aPath);
+                                    File.Move(downloadedAudio, m4aPath);
+                                    downloadedAudio = m4aPath;
+                                }
+                                audioPath = downloadedAudio;
+                                Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]背景音乐下载成功：{Path.GetFileName(audioPath)}");
+                            }
+                            else
+                            {
+                                foreach (var leftover in new[] { audioTarget, audioActual }.Distinct())
+                                {
+                                    if (!string.IsNullOrWhiteSpace(leftover) && File.Exists(leftover))
+                                    {
+                                        try { File.Delete(leftover); } catch { /* 忽略残文件清理失败 */ }
+                                    }
+                                }
+                                Log.Warning($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]背景音乐下载失败，不影响图片入库");
+                            }
+                        }
+                    }
+                }
+                catch (Exception audioEx)
+                {
+                    Log.Warning(audioEx, $"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]背景音乐处理异常，不影响图片入库");
+                }
+
+                // 音频追加在图片/Live 文件之后；图片索引、ImageCount、主路径均只识别图片/视频扩展名，不受影响。
+                var allSavedFiles = audioPath != null && !savedFiles.Contains(audioPath)
+                    ? savedFiles.Concat(new[] { audioPath }).ToList()
+                    : savedFiles;
+
                 var first = images.FirstOrDefault();
                 var virtualBitRate = new VideoBitRate
                 {
@@ -1777,7 +1846,7 @@ namespace dy.net.job
                     {
                         Width = first?.Width ?? 0,
                         Height = first?.Height ?? 0,
-                        DataSize = savedFiles.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0)
+                        DataSize = allSavedFiles.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0)
                     }
                 };
 
@@ -1789,11 +1858,11 @@ namespace dy.net.job
                 videoEntity.VideoUrl = "/";
                 videoEntity.ViedoType = VideoType;
                 videoEntity.OnlyImgOrOnlyMp3 = true;
-                videoEntity.SavedFiles = JsonConvert.SerializeObject(savedFiles);
+                videoEntity.SavedFiles = JsonConvert.SerializeObject(allSavedFiles);
                 videoEntity.IsMergeVideo = 0;
 
                 WorkFileInventory.Refresh(videoEntity);
-                Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]处理完成，落盘文件 {savedFiles.Count} 个，待入库");
+                Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-图文[{item.AwemeId}]处理完成，落盘文件 {allSavedFiles.Count} 个，待入库");
                 return videoEntity;
             }
             catch (Exception ex)
