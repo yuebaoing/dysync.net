@@ -48,6 +48,11 @@
 
         public bool UnOpen { get; set; }
 
+        /// <summary>
+        /// 关注关系过滤：null=全部（兼容旧端）；false=仅真实关注 IsNoFollowed=0；true=仅手动/回填反查补录的非关注 IsNoFollowed=1。
+        /// </summary>
+        public bool? IsNoFollowed { get; set; }
+
     }
 
     public class FollowUpdateDto
