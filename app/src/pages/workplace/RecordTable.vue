@@ -183,6 +183,19 @@
               </a-button>
             </a-popover>
           </div>
+          <div class="info-item info-delete-item">
+            <a-button
+              danger
+              size="small"
+              class="preview-delete-btn"
+              :loading="previewDeleting"
+              :disabled="!currentVideoInfo?.id"
+              @click="handleDeleteCurrent"
+            >
+              <DeleteOutlined />
+              <span>删除</span>
+            </a-button>
+          </div>
         </div>
       </div>
     </a-modal>
@@ -1231,6 +1244,46 @@ const handleDelete = (record: DataItem) => {
   });
 };
 
+// 预览弹窗内永久删除当前作品（与表格行「永久删除」同一接口：删文件/记录并写入防重下名单）
+const previewDeleting = ref(false);
+const handleDeleteCurrent = () => {
+  const record = currentVideoInfo.value;
+  if (!record?.id) {
+    message.warning('视频ID不存在，无法删除');
+    return;
+  }
+  if (previewDeleting.value) return;
+
+  Modal.confirm({
+    title: '确认永久删除',
+    content: `确定永久删除「${formatVideoTitle(record.videoTitle)}」吗？文件与记录将被删除，以后同步也不会再下载。`,
+    okText: '永久删除',
+    cancelText: '取消',
+    okType: 'danger',
+    onOk: async () => {
+      if (previewDeleting.value) return;
+      previewDeleting.value = true;
+      try {
+        const res = await useApiStore().DeleteVideo(record.id);
+        if (res.code == 0) {
+          message.success('永久删除成功，以后不会再下载。');
+          // 移除可能残留的表格勾选，避免已删 ID 留在批量选择集合
+          selectedRowKeys.value = selectedRowKeys.value.filter((key) => String(key) !== String(record.id));
+          handleCancel();
+          GetRecords();
+        } else {
+          message.error(res.message || '永久删除失败');
+        }
+      } catch (error) {
+        console.error('预览弹窗永久删除失败', error);
+        message.error('视频永久删除失败，请稍后再试');
+      } finally {
+        previewDeleting.value = false;
+      }
+    },
+  });
+};
+
 // 新增：复制视频路径方法
 const copyVideoPath = (path?: string) => {
   if (!path) {
@@ -1603,6 +1656,23 @@ onMounted(() => {
   white-space: nowrap;
 }
 
+/* 预览弹窗底部删除操作：推到信息栏最右侧 */
+.info-delete-item {
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.preview-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 14px !important;
+  height: 28px !important;
+  font-size: 13px !important;
+  white-space: nowrap;
+}
+
 .video-title-link {
   color: #1890ff;
   cursor: pointer;
@@ -1754,6 +1824,10 @@ onMounted(() => {
     gap: 12px;
     flex-direction: column;
     align-items: flex-start;
+  }
+  .info-delete-item {
+    margin-left: 0;
+    justify-content: flex-start;
   }
   :deep(.ant-modal-title) {
     max-width: calc(100% - 25px) !important;
