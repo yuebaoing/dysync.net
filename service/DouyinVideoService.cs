@@ -52,11 +52,12 @@ namespace dy.net.service
             DouyinCookieRepository douyinCookieRepository,
             ISqlSugarClient sqlSugarClient,
             DouyinVideoStatisticsService videoStatisticsService,
-            DouyinHttpClientService douyinHttpClientService,
-            DouyinFollowService douyinFollowService,
-            DouyinCommonService douyinCommonService,
-            IServiceProvider serviceProvider)
+            DouyinHttpClientService douyinHttpClientService = null,
+            DouyinFollowService douyinFollowService = null,
+            DouyinCommonService douyinCommonService = null,
+            IServiceProvider serviceProvider = null)
         {
+            // 后四个依赖带默认值仅为兼容单元测试的窄构造；生产 DI 仍注入全部已注册服务。
             _dyCollectVideoRepository = dyCollectVideoRepository;
             this.douyinCookieRepository = douyinCookieRepository;
             this.sqlSugarClient = sqlSugarClient;
@@ -105,6 +106,14 @@ namespace dy.net.service
                     .Query(x => allAwemeIds.Contains(x.AwemeId))
                     .ToListAsync();
                 var oldStatisticSnapshots = existingVideos.Select(CloneStatisticFields).ToList();
+
+                // 历史同业务键重复收敛（作品+账号+类型+自定义分类）。
+                // 必须按“覆盖更新前”的原始键分组：下方更新会把同 AwemeId 的跨类型行刷成同一类型，
+                // 若按更新后的值分组，会误删合法的喜欢/关注多记录（归类模型见 #19）。
+                var duplicateIdsToDelete = BuildSafeDuplicateDeleteIds(existingVideos);
+                var retainedExisting = existingVideos
+                    .Where(v => !duplicateIdsToDelete.Contains(v.Id))
+                    .ToList();
 
             // 3. 分拆数据集：不存在的（插入）、已存在的（更新）
                 var existingAwemeIdSet = existingVideos.Select(v => v.AwemeId).ToHashSet();
@@ -157,13 +166,25 @@ namespace dy.net.service
                                 existingVideo.SyncTime = updateData.SyncTime;
                             }
                         }
-                    // 批量更新数据库
-                        updatedCount = await _dyCollectVideoRepository.UpdateRangeAsync(existingVideos);
+                    // 批量更新数据库（将作为历史重复删除的行不再无意义更新）
+                        updatedCount = await _dyCollectVideoRepository.UpdateRangeAsync(retainedExisting);
                     }
 
+                    // 同业务键历史重复收敛：仅删除“冗余存活文件已被主行覆盖”的安全行；
+                    // 仍持有独有文件的组在 BuildSafeDuplicateDeleteIds 内跳过并告警，留待磁盘对账/人工合并。
+                    if (duplicateIdsToDelete.Count > 0)
+                    {
+                        var deletedCount = await _dyCollectVideoRepository
+                            .DeleteByIdsAsync(duplicateIdsToDelete.Cast<object>());
+                        Log.Information("同业务键重复视频收敛删除 {Deleted}/{Expected} 行，AwemeIds={AwemeIds}",
+                            deletedCount, duplicateIdsToDelete.Count, string.Join(",", allAwemeIds));
+                    }
+
+                    // old 快照含全部更新前行（含被删冗余），new 只含插入行与保留行，
+                    // 被删行只参与 -1 差量，避免统计虚高。
                     await videoStatisticsService.ApplyChangesAsync(
                         oldStatisticSnapshots,
-                        videosToInsert.Concat(existingVideos));
+                        videosToInsert.Concat(retainedExisting));
                 }, ex =>
                 {
                     Serilog.Log.Error(ex, "批量插入/更新抖音视频失败，AwemeIds：{AwemeIds}", string.Join(",", allAwemeIds));
@@ -1081,64 +1102,35 @@ namespace dy.net.service
             var toInsert = new List<DouyinVideo>();
             var toDelete = new List<DouyinVideo>();
             var toRepair = new List<DouyinVideo>();
+            // 本轮已新建但尚未提交的记录也要按 AwemeId 判重：同一作品可能被多个扫描根、
+            // 新旧目录或 favorite/uper 双挂载各枚举成一个磁盘组，不登记会在同一轮 InsertRange 出多行。
+            var pendingInsertByAweme = new Dictionary<string, DouyinVideo>(StringComparer.Ordinal);
 
             // 磁盘 → 数据库：缺失作品补建；已存在作品把磁盘新增文件并入清单、移除磁盘已删文件
             foreach (var g in groups)
             {
-                if (existingById.TryGetValue(g.AwemeId, out var rec))
+                var awemeKey = string.IsNullOrWhiteSpace(g.AwemeId) ? null : g.AwemeId.Trim();
+                DouyinVideo rec = null;
+                var isPendingInsert = false;
+                if (awemeKey != null)
                 {
-                    var saved = ParseSavedFiles(rec);
-
-                    // 主路径 + 清单 + 磁盘扫描组合并，统一做存在性与同源挂载别名去重，
-                    // 避免 favorite/uper 双 bind 把同一批文件重复并入 SavedFiles、FileSize 与图文张数翻倍。
-                    var candidates = new List<string>(saved);
-                    if (!string.IsNullOrWhiteSpace(rec.VideoSavePath))
-                        candidates.Add(rec.VideoSavePath);
-                    if (g.Files != null)
-                        candidates.AddRange(g.Files);
-
-                    var aliveList = DistinctExistingFiles(candidates)
-                        .OrderBy(x => x, StringComparer.Ordinal).ToList();
-
-                    var savedCanonical = new HashSet<string>(
-                        saved.Where(File.Exists).Select(CanonicalFileKey),
-                        StringComparer.OrdinalIgnoreCase);
-                    var aliveCanonical = new HashSet<string>(
-                        aliveList.Select(CanonicalFileKey),
-                        StringComparer.OrdinalIgnoreCase);
-
-                    var changed = aliveList.Count != saved.Count
-                        || saved.Any(s => !File.Exists(s))
-                        || !aliveCanonical.SetEquals(savedCanonical)
-                        || rec.OnlyImgOrOnlyMp3 != g.IsImagePost;
-
-                    // 作者名只存昵称，账号单独存 AuthorId；整串「昵称@账号」拆分修正
-                    var (dirNick, dirAccount) = DiskInventoryScanner.SplitAuthorDir(rec.Author);
-                    if (rec.Author?.Contains('@') == true)
+                    if (pendingInsertByAweme.TryGetValue(awemeKey, out var pendingRec))
                     {
-                        rec.Author = string.IsNullOrWhiteSpace(dirNick) ? g.AuthorNick : dirNick;
-                        changed = true;
+                        rec = pendingRec;
+                        isPendingInsert = true;
                     }
-                    if (string.IsNullOrWhiteSpace(rec.AuthorId))
+                    else
                     {
-                        rec.AuthorId = string.IsNullOrWhiteSpace(dirAccount) ? g.AuthorAccount : dirAccount;
-                        rec.DyUserId = rec.AuthorId;
-                        changed = true;
+                        existingById.TryGetValue(awemeKey, out rec);
                     }
-                    if (string.IsNullOrWhiteSpace(rec.AuthorAvatar) && !string.IsNullOrWhiteSpace(g.AuthorAvatarPath))
-                    {
-                        rec.AuthorAvatar = g.AuthorAvatarPath;
-                        changed = true;
-                    }
+                }
 
-                    if (changed)
-                    {
-                        rec.VideoSavePath = PickPrimaryFile(aliveList);
-                        rec.SavedFiles = JsonConvert.SerializeObject(aliveList);
-                        rec.FileSize = aliveList.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0);
-                        rec.OnlyImgOrOnlyMp3 = g.IsImagePost;
+                if (rec != null)
+                {
+                    var changed = ApplyDiskGroupToRecord(rec, g);
+                    // 待插入对象还没有主键行，不能进 Update 列表；其合并结果保留在内存，随 Insert 一起落库。
+                    if (changed && !isPendingInsert && !toRepair.Contains(rec))
                         toRepair.Add(rec);
-                    }
                     continue;
                 }
 
@@ -1168,6 +1160,8 @@ namespace dy.net.service
                     Tag1 = null,
                 };
                 toInsert.Add(video);
+                if (awemeKey != null)
+                    pendingInsertByAweme[awemeKey] = video;
             }
 
             // 数据库 → 磁盘：记录对应磁盘组已不存在的清理；仍有残留文件的修正清单
@@ -1216,8 +1210,52 @@ namespace dy.net.service
             await WithVideoMutationLockAsync(async () =>
                 await _dyCollectVideoRepository.UseTranAsync(async () =>
                 {
+                    // 锁内复查：磁盘扫描与文件 IO 都在锁外执行，期间在线同步/强制重新下载可能已经
+                    // 写入同一作品。若仍按旧快照盲插会产生同业务键双行；命中已存在则放弃补插，
+                    // 磁盘文件不会丢，下一轮对账会把它们并入已存在记录的清单。
+                    if (toInsert.Count > 0)
+                    {
+                        var candidateAwemeIds = toInsert
+                            .Select(v => v.AwemeId)
+                            .Where(id => !string.IsNullOrWhiteSpace(id))
+                            .Select(id => id.Trim())
+                            .Distinct(StringComparer.Ordinal)
+                            .ToList();
+
+                        if (candidateAwemeIds.Count > 0)
+                        {
+                            var racedRecords = await _dyCollectVideoRepository
+                                .Query(x => candidateAwemeIds.Contains(x.AwemeId))
+                                .ToListAsync();
+                            var racedAwemeIds = racedRecords
+                                .Select(v => v.AwemeId?.Trim())
+                                .Where(id => !string.IsNullOrEmpty(id))
+                                .ToHashSet(StringComparer.Ordinal);
+
+                            var skippedInserts = toInsert
+                                .Where(v => v.AwemeId != null && racedAwemeIds.Contains(v.AwemeId.Trim()))
+                                .ToList();
+                            if (skippedInserts.Count > 0)
+                            {
+                                Log.Warning(
+                                    "磁盘对账写库前复查发现 {Count} 条补建记录已被在线链路写入，跳过插入以免重复：{AwemeIds}",
+                                    skippedInserts.Count,
+                                    string.Join(",", skippedInserts.Select(v => v.AwemeId).Distinct()));
+                                toInsert = toInsert.Except(skippedInserts).ToList();
+                            }
+                        }
+                    }
+
                     if (toInsert.Count > 0) await _dyCollectVideoRepository.InsertRangeAsync(toInsert);
-                    if (toRepair.Count > 0) await _dyCollectVideoRepository.UpdateRangeAsync(toRepair);
+                    // 同一持久化记录可能被多个磁盘组命中，按主键去重后再批量更新。
+                    if (toRepair.Count > 0)
+                    {
+                        var distinctRepair = toRepair
+                            .GroupBy(v => v.Id)
+                            .Select(g => g.First())
+                            .ToList();
+                        await _dyCollectVideoRepository.UpdateRangeAsync(distinctRepair);
+                    }
                     if (toDelete.Count > 0) await _dyCollectVideoRepository.DeleteByIdsAsync(toDelete.Select(x => x.Id).Cast<object>());
                 }, ex => Log.Error(ex, "磁盘对账写库失败")));
 
@@ -1245,6 +1283,66 @@ namespace dy.net.service
         {
             if (string.IsNullOrWhiteSpace(path)) return;
             groups.AddRange(DiskInventoryScanner.ScanRoot(path, type, cookieId, skipped));
+        }
+
+        /// <summary>
+        /// 把一个磁盘扫描组的存活文件与作者信息合并进记录（已持久化或本轮待插入均可）。
+        /// 主路径 + 清单 + 磁盘组统一做存在性与同源挂载别名去重，避免 favorite/uper 双 bind
+        /// 把同一批文件重复并入 SavedFiles、FileSize 与图文张数翻倍。返回是否发生变化。
+        /// </summary>
+        private static bool ApplyDiskGroupToRecord(DouyinVideo rec, DiskInventoryScanner.DiskMediaGroup g)
+        {
+            var saved = ParseSavedFiles(rec);
+
+            var candidates = new List<string>(saved);
+            if (!string.IsNullOrWhiteSpace(rec.VideoSavePath))
+                candidates.Add(rec.VideoSavePath);
+            if (g.Files != null)
+                candidates.AddRange(g.Files);
+
+            var aliveList = DistinctExistingFiles(candidates)
+                .OrderBy(x => x, StringComparer.Ordinal).ToList();
+
+            var savedCanonical = new HashSet<string>(
+                saved.Where(File.Exists).Select(CanonicalFileKey),
+                StringComparer.OrdinalIgnoreCase);
+            var aliveCanonical = new HashSet<string>(
+                aliveList.Select(CanonicalFileKey),
+                StringComparer.OrdinalIgnoreCase);
+
+            var changed = aliveList.Count != saved.Count
+                || saved.Any(s => !File.Exists(s))
+                || !aliveCanonical.SetEquals(savedCanonical)
+                || rec.OnlyImgOrOnlyMp3 != g.IsImagePost;
+
+            // 作者名只存昵称，账号单独存 AuthorId；整串「昵称@账号」拆分修正
+            var (dirNick, dirAccount) = DiskInventoryScanner.SplitAuthorDir(rec.Author);
+            if (rec.Author?.Contains('@') == true)
+            {
+                rec.Author = string.IsNullOrWhiteSpace(dirNick) ? g.AuthorNick : dirNick;
+                changed = true;
+            }
+            if (string.IsNullOrWhiteSpace(rec.AuthorId))
+            {
+                rec.AuthorId = string.IsNullOrWhiteSpace(dirAccount) ? g.AuthorAccount : dirAccount;
+                rec.DyUserId = rec.AuthorId;
+                changed = true;
+            }
+            if (string.IsNullOrWhiteSpace(rec.AuthorAvatar) && !string.IsNullOrWhiteSpace(g.AuthorAvatarPath))
+            {
+                rec.AuthorAvatar = g.AuthorAvatarPath;
+                changed = true;
+            }
+
+            if (changed)
+            {
+                rec.VideoSavePath = PickPrimaryFile(aliveList);
+                rec.SavedFiles = JsonConvert.SerializeObject(aliveList);
+                rec.FileSize = aliveList.Sum(p => File.Exists(p) ? new FileInfo(p).Length : 0);
+                rec.OnlyImgOrOnlyMp3 = g.IsImagePost;
+            }
+
+            return changed;
         }
 
         private static List<string> ParseSavedFiles(DouyinVideo v)
@@ -1685,6 +1783,85 @@ namespace dy.net.service
                 IsMergeVideo = video.IsMergeVideo,
                 FileSize = video.FileSize
             };
+        }
+
+        /// <summary>
+        /// 视频记录的完整业务身份：同一作品在同一授权账号、同一同步类型、同一自定义收藏夹/合集下
+        /// 只允许一条。喜欢(1)/关注(3)以及不同 Cate 的多行是合法模型，不能并入此键。
+        /// </summary>
+        private static string VideoBusinessKey(DouyinVideo v) =>
+            string.Join("|",
+                (v.AwemeId ?? string.Empty).Trim(),
+                v.CookieId ?? string.Empty,
+                ((int)v.ViedoType).ToString(),
+                v.CateId ?? string.Empty,
+                v.CateXId ?? string.Empty);
+
+        /// <summary>枚举一条记录引用的全部媒体路径（主路径 + SavedFiles 清单）。</summary>
+        private static IEnumerable<string> EnumerateFileReferences(DouyinVideo v)
+        {
+            if (!string.IsNullOrWhiteSpace(v.VideoSavePath))
+                yield return v.VideoSavePath;
+            foreach (var file in ParseSavedFiles(v))
+                yield return file;
+        }
+
+        private static long SnowflakeIdOrZero(string id) =>
+            long.TryParse(id, out var value) ? value : 0;
+
+        /// <summary>
+        /// 计算可安全删除的同业务键冗余记录 Id。
+        /// 选主顺序：文件清单条数 → 文件总大小 → 同步时间 → 雪花 Id（越大越新）。
+        /// 仅当冗余行引用的“仍存活文件”都能在主行按物理身份（含 favorite/uper 同源别名）找到时才删除；
+        /// 若冗余行还持有主行没有的存活文件（常见于新旧目录各存一份物理副本），跳过自动删除并告警，
+        /// 避免删掉唯一文件引用；这类组交给磁盘对账合并清单或一次性迁移脚本处理。
+        /// </summary>
+        private static HashSet<string> BuildSafeDuplicateDeleteIds(List<DouyinVideo> existingVideos)
+        {
+            var idsToDelete = new HashSet<string>(StringComparer.Ordinal);
+            if (existingVideos == null || existingVideos.Count <= 1)
+                return idsToDelete;
+
+            foreach (var group in existingVideos
+                .Where(v => !string.IsNullOrWhiteSpace(v.AwemeId))
+                .GroupBy(VideoBusinessKey, StringComparer.Ordinal))
+            {
+                if (group.Count() <= 1)
+                    continue;
+
+                var ordered = group
+                    .OrderByDescending(v => ParseSavedFiles(v).Count)
+                    .ThenByDescending(v => v.FileSize)
+                    .ThenByDescending(v => v.SyncTime)
+                    .ThenByDescending(v => SnowflakeIdOrZero(v.Id))
+                    .ToList();
+                var primary = ordered[0];
+
+                var primaryFileKeys = new HashSet<string>(
+                    EnumerateFileReferences(primary)
+                        .Where(File.Exists)
+                        .Select(CanonicalFileKey),
+                    StringComparer.OrdinalIgnoreCase);
+
+                foreach (var duplicate in ordered.Skip(1))
+                {
+                    var hasUnhandledAliveFile = EnumerateFileReferences(duplicate)
+                        .Where(File.Exists)
+                        .Any(path => !primaryFileKeys.Contains(CanonicalFileKey(path)));
+
+                    if (hasUnhandledAliveFile)
+                    {
+                        Log.Warning(
+                            "同业务键重复记录含主行未覆盖的存活文件，跳过自动删除：AwemeId={AwemeId}, KeepId={KeepId}, DupId={DupId}",
+                            primary.AwemeId, primary.Id, duplicate.Id);
+                        continue;
+                    }
+
+                    idsToDelete.Add(duplicate.Id);
+                }
+            }
+
+            return idsToDelete;
         }
 
         /// <summary>
