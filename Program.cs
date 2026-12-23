@@ -181,6 +181,15 @@ namespace dy.net
             services.AddSingleton<DatabaseMigrationJobService>();
             services.AddHostedService(provider =>
                 provider.GetRequiredService<DatabaseMigrationJobService>());
+
+            // 重下队列（dy_rd_video）后台消费者：补上原先只入队、无消费方的断链。
+            // Processor 依赖 Scoped 的仓储/ISqlSugarClient，必须按 Scoped 注册，由 Worker 每轮建子作用域解析；
+            // Worker 本身只依赖 IServiceScopeFactory，用单例 + 工厂注册，并先登记具体类型，
+            // 避免 AddServicesFromNamespace 扫描时把 IHostedService 再注册一遍导致启动两个实例。
+            services.AddScoped<DouyinRedownloadProcessor>();
+            services.AddSingleton<DouyinRedownloadWorker>();
+            services.AddHostedService(provider => provider.GetRequiredService<DouyinRedownloadWorker>());
+
             // 扫码会话保存在内存里，必须是单例
             services.AddSingleton<DouyinQrLoginService>();
 
