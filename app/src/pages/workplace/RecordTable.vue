@@ -1070,7 +1070,7 @@ const reDownload = (param: object) => {
       .then((res) => {
         loading.value = false;
         if (res.code === 0) {
-          message.success('删除成功，下次任务执行时会重新下载');
+          message.success('已加入重新下载队列，后台将自动拉回，完成后刷新列表即可查看');
           // 刷新数据并清空选中状态
           GetRecords();
           selectedRowKeys.value = [];
