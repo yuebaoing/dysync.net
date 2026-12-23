@@ -2,6 +2,7 @@ using dy.net.model.dto;
 using dy.net.model.entity;
 using dy.net.repository;
 using dy.net.service;
+using Newtonsoft.Json;
 using Xunit;
 
 namespace dy.net.tests.Integration;
@@ -140,5 +141,134 @@ public class DouyinVideoServiceTests : SqliteTestBase
         Assert.Equal(2, stats.VideoCount);      // 删除后统计同步减少
         Assert.Equal(2, stats.CollectCount);
         Assert.Null(await svc.GetByAwemeId("aweme-2"));
+    }
+
+    [Fact]
+    public async Task BatchInsertOrUpdate_SameBusinessKeyDuplicates_ConvergeToNewerPrimary()
+    {
+        var svc = CreateService();
+        var sharedFile = Path.GetTempFileName();
+        try
+        {
+            var older = MakeVideo(901);
+            older.Id = "dup-a";
+            older.VideoSavePath = sharedFile;
+            older.SavedFiles = JsonConvert.SerializeObject(new[] { sharedFile });
+
+            var newer = MakeVideo(901);
+            newer.Id = "dup-b";
+            newer.FileSize = older.FileSize + 1;
+            newer.SyncTime = older.SyncTime.AddSeconds(1);
+            newer.VideoSavePath = sharedFile;
+            newer.SavedFiles = JsonConvert.SerializeObject(new[] { sharedFile });
+
+            await Db.Insertable(new List<DouyinVideo> { older, newer }).ExecuteCommandAsync();
+            // 直接播种绕过了统计差量，先按生产对账口径重建，避免统计 guard 把正常扣减判成负数。
+            await new DouyinVideoStatisticsService(Db).RebuildAsync();
+
+            var incoming = MakeVideo(901);
+            incoming.VideoSavePath = sharedFile;
+            incoming.SavedFiles = JsonConvert.SerializeObject(new[] { sharedFile });
+
+            Assert.True(await svc.BatchInsertOrUpdate(new List<DouyinVideo> { incoming }));
+
+            var rows = await Db.Queryable<DouyinVideo>()
+                .Where(x => x.AwemeId == "aweme-901")
+                .ToListAsync();
+            Assert.Single(rows);
+            Assert.Equal("dup-b", rows[0].Id);
+
+            var stats = await svc.GetStatics();
+            Assert.Equal(1, stats.VideoCount);
+        }
+        finally { File.Delete(sharedFile); }
+    }
+
+    [Fact]
+    public async Task BatchInsertOrUpdate_DifferentVideoTypeRows_AreNotMergedAsDuplicates()
+    {
+        var svc = CreateService();
+        var favoriteFile = Path.GetTempFileName();
+        var followFile = Path.GetTempFileName();
+        try
+        {
+            var favorite = MakeVideo(902);
+            favorite.Id = "type-favorite";
+            favorite.ViedoType = VideoTypeEnum.dy_favorite;
+            favorite.VideoSavePath = favoriteFile;
+            favorite.SavedFiles = JsonConvert.SerializeObject(new[] { favoriteFile });
+
+            var follow = MakeVideo(902);
+            follow.Id = "type-follow";
+            follow.ViedoType = VideoTypeEnum.dy_follows;
+            follow.VideoSavePath = followFile;
+            follow.SavedFiles = JsonConvert.SerializeObject(new[] { followFile });
+
+            await Db.Insertable(new List<DouyinVideo> { favorite, follow }).ExecuteCommandAsync();
+            await new DouyinVideoStatisticsService(Db).RebuildAsync();
+
+            // 入参为收藏类型；旧逻辑会把同 AwemeId 行一起覆盖更新，但不同业务键的行不得被当重复删除。
+            var incoming = MakeVideo(902);
+            incoming.ViedoType = VideoTypeEnum.dy_favorite;
+            incoming.VideoSavePath = favoriteFile;
+            incoming.SavedFiles = JsonConvert.SerializeObject(new[] { favoriteFile });
+
+            Assert.True(await svc.BatchInsertOrUpdate(new List<DouyinVideo> { incoming }));
+
+            var rows = await Db.Queryable<DouyinVideo>()
+                .Where(x => x.AwemeId == "aweme-902")
+                .ToListAsync();
+            Assert.Equal(2, rows.Count);
+            Assert.Contains(rows, x => x.Id == "type-favorite");
+            Assert.Contains(rows, x => x.Id == "type-follow");
+
+            var stats = await svc.GetStatics();
+            Assert.Equal(2, stats.VideoCount);
+        }
+        finally
+        {
+            File.Delete(favoriteFile);
+            File.Delete(followFile);
+        }
+    }
+
+    [Fact]
+    public async Task BatchInsertOrUpdate_SameKeyDuplicateWithUniqueAliveFile_IsNotAutoDeleted()
+    {
+        var svc = CreateService();
+        var fileA = Path.GetTempFileName();
+        var fileB = Path.GetTempFileName();
+        try
+        {
+            var rowA = MakeVideo(903);
+            rowA.Id = "unique-a";
+            rowA.VideoSavePath = fileA;
+            rowA.SavedFiles = JsonConvert.SerializeObject(new[] { fileA });
+
+            var rowB = MakeVideo(903);
+            rowB.Id = "unique-b";
+            rowB.VideoSavePath = fileB;
+            rowB.SavedFiles = JsonConvert.SerializeObject(new[] { fileB });
+
+            await Db.Insertable(new List<DouyinVideo> { rowA, rowB }).ExecuteCommandAsync();
+            await new DouyinVideoStatisticsService(Db).RebuildAsync();
+
+            var incoming = MakeVideo(903);
+            incoming.VideoSavePath = fileA;
+            incoming.SavedFiles = JsonConvert.SerializeObject(new[] { fileA });
+
+            Assert.True(await svc.BatchInsertOrUpdate(new List<DouyinVideo> { incoming }));
+
+            // 冗余行仍持有主行没有的存活物理文件（新旧目录各一份），保守跳过删除，等待清单合并/人工迁移。
+            var count = await Db.Queryable<DouyinVideo>()
+                .Where(x => x.AwemeId == "aweme-903")
+                .CountAsync();
+            Assert.Equal(2, count);
+        }
+        finally
+        {
+            File.Delete(fileA);
+            File.Delete(fileB);
+        }
     }
 }
