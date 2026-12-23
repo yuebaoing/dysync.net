@@ -408,6 +408,11 @@ namespace dy.net.extension
             });
 
             services.AddScoped<DouyinQuartzJobService>();
+
+            // 重下队列消费者（DouyinRedownloadWorker/Processor）不在此注册：
+            // Program 的 AddServicesFromNamespace 会把 BackgroundService 的 IHostedService
+            // 接口再注册一次，而“跳过已注册”只按具体类型判断，直接 AddHostedService<T>()
+            // 会导致后台服务被启动两份。统一在 Program 中按 AudioExportWorker 的模式注册。
         }
 
         /// <summary>
