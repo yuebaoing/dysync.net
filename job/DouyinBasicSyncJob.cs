@@ -1405,6 +1405,52 @@ namespace dy.net.job
         }
 
         /// <summary>
+        /// 重下队列专用强制处理入口：绕过增量翻页、OnlySyncNew 以及列表侧"已存在即跳过整条"
+        /// 等判断，直接处理由 aweme/detail 取回的单个作品并入库。已落盘的分片会复用，缺失分片补下。
+        /// 返回入库成功的实体；下载或入库失败返回 null，由调用方回写队列失败状态。
+        /// </summary>
+        public async Task<DouyinVideo> ForceRedownloadAwemeAsync(
+            DouyinCookie cookie,
+            Aweme item,
+            AppConfig config,
+            DouyinFollowed followed = null,
+            DouyinCollectCate cate = null)
+        {
+            if (cookie == null || item == null || string.IsNullOrWhiteSpace(item.AwemeId))
+            {
+                Log.Warning("强制重下跳过：cookie 或作品节点为空");
+                return null;
+            }
+
+            // 列表处理前会补全作者抖音号，目录/命名账号段依赖它。
+            await EnsureAuthorAccountAsync(cookie, item);
+
+            var isImageSet = item.Images != null && item.Images.Count > 0;
+            Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-强制重下开始，类型={(isImageSet ? "图文" : "视频")}，aweme={item.AwemeId}");
+
+            // 图文与普通视频是两条下载/构建链路，按作品形态分流（图文没有 Video.BitRate，不能走视频匹配）。
+            DouyinVideo video = isImageSet
+                ? await ProcessImageSetAndMergeToVideo(cookie, item, config, followed, cate, null)
+                : await ProcessSingleVideo(cookie, item, config, followed, cate, null);
+
+            if (video == null)
+            {
+                Log.Error($"{GetDownloadLogPrefix(cookie, item, cate)}-强制重下失败：下载/构建实体返回空，aweme={item.AwemeId}");
+                return null;
+            }
+
+            var savedCount = await SaveVideos(cookie, new List<DouyinVideo> { video });
+            if (savedCount <= 0)
+            {
+                Log.Error($"{GetDownloadLogPrefix(cookie, item, cate)}-强制重下入库失败，aweme={item.AwemeId}");
+                return null;
+            }
+
+            Log.Information($"{GetDownloadLogPrefix(cookie, item, cate)}-强制重下成功并入库，aweme={item.AwemeId}");
+            return video;
+        }
+
+        /// <summary>
         /// 处理单个视频--正常的收藏喜欢关注的 视频
         /// 负责下载视频、封面、头像，生成NFO文件，创建视频实体等
         /// </summary>
