@@ -3,6 +3,8 @@
 
     <DatabaseMigrationPanel />
 
+    <DatabaseBackupPanel />
+
     <div class="migration-notes">
       <div class="note-item">
         <span class="note-index">01</span>
@@ -22,6 +24,7 @@
 
 <script lang="ts" setup>
 import DatabaseMigrationPanel from '@/components/setting/DatabaseMigrationPanel.vue';
+import DatabaseBackupPanel from '@/components/setting/DatabaseBackupPanel.vue';
 </script>
 
 <style scoped>

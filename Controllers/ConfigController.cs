@@ -132,6 +132,144 @@ namespace dy.net.Controllers
         }
 
 
+        /// <summary>导出完整 SQLite 业务数据库快照。</summary>
+        [HttpGet("database/backup/export")]
+        public async Task<IActionResult> ExportDatabaseBackup([FromServices] SqliteBackupService backupService)
+        {
+            try
+            {
+                if (!backupService.IsSqlite)
+                {
+                    return ApiResult.Fail("当前使用 MySQL/PostgreSQL，请使用数据库自带导出工具备份");
+                }
+
+                var filePath = await backupService.CreateSnapshotAsync();
+                var stream = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    bufferSize: 4096,
+                    FileOptions.DeleteOnClose);
+
+                var downloadName = $"dysync-full-backup-{DateTime.Now:yyyyMMdd-HHmmss}.sqlite";
+                return File(stream, "application/octet-stream", downloadName);
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Error(ex, "导出数据库备份失败");
+                return ApiResult.Fail(ex.GetBaseException().Message);
+            }
+        }
+
+        /// <summary>上传 SQLite 快照并在停掉调度任务后覆盖恢复，成功后重启服务。</summary>
+        [HttpPost("database/backup/import")]
+        [RequestSizeLimit(536_870_912)]
+        [RequestFormLimits(MultipartBodyLengthLimit = 536_870_912)]
+        public async Task<IActionResult> ImportDatabaseBackup(
+            IFormFile file,
+            [FromServices] SqliteBackupService backupService,
+            [FromServices] Quartz.ISchedulerFactory schedulerFactory)
+        {
+            if (file == null || file.Length <= 0)
+            {
+                return ApiResult.Fail("请选择要导入的 .sqlite 数据库备份文件");
+            }
+
+            if (!backupService.IsSqlite)
+            {
+                return ApiResult.Fail("当前使用 MySQL/PostgreSQL，不能导入 SQLite 文件备份；请使用数据库原生恢复方式");
+            }
+
+            var migrationStatus = databaseMigrationJobService.GetStatus();
+            if (string.Equals(migrationStatus.State, DatabaseMigrationJobStates.Running, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(migrationStatus.State, DatabaseMigrationJobStates.Queued, StringComparison.OrdinalIgnoreCase))
+            {
+                return ApiResult.Fail("数据库迁移任务正在执行，请等待迁移结束后再恢复备份");
+            }
+
+            var tempPath = Path.Combine(Path.GetTempPath(), $"dysync-restore-upload-{Guid.NewGuid():N}.sqlite");
+            try
+            {
+                await using (var output = System.IO.File.Create(tempPath))
+                {
+                    await file.CopyToAsync(output);
+                }
+
+                try
+                {
+                    await backupService.ValidateBackupAsync(tempPath);
+                }
+                catch (Exception ex)
+                {
+                    return ApiResult.Fail(ex.GetBaseException().Message);
+                }
+
+                if (!await BackupImportGate.WaitAsync(0))
+                {
+                    return ApiResult.Fail("已有配置或数据库恢复任务正在执行，请稍候");
+                }
+
+                Quartz.IScheduler scheduler = null;
+                var resumeScheduler = false;
+                var restartScheduled = false;
+                try
+                {
+                    scheduler = await schedulerFactory.GetScheduler();
+                    resumeScheduler = !scheduler.InStandbyMode;
+                    await scheduler.Standby();
+
+                    if ((await scheduler.GetCurrentlyExecutingJobs()).Count > 0)
+                    {
+                        return ApiResult.Fail("同步任务正在运行，请等待本轮任务结束后再恢复数据库");
+                    }
+
+                    var result = await backupService.RestoreAsync(tempPath);
+                    applicationRestartService.RestartAfterResponse(TimeSpan.FromSeconds(2));
+                    restartScheduled = true;
+
+                    Serilog.Log.Warning(
+                        "SQLite 数据库备份已恢复，旧库保留在 {PreviousDatabasePath}，服务将重启",
+                        result.PreviousDatabasePath);
+
+                    return ApiResult.Success(new
+                    {
+                        restarting = true,
+                        previousDatabasePath = result.PreviousDatabasePath,
+                        message = "数据库备份导入成功，服务将在 2 秒后自动重启；请等待页面恢复后再操作。"
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Serilog.Log.Error(ex, "导入数据库备份失败");
+                    return ApiResult.Fail(ex is InvalidOperationException
+                        ? ex.Message
+                        : "数据库恢复失败，原数据库未被替换；请检查文件格式和服务器日志");
+                }
+                finally
+                {
+                    try
+                    {
+                        if (!restartScheduled && resumeScheduler && scheduler != null)
+                        {
+                            await scheduler.Start();
+                        }
+                    }
+                    finally
+                    {
+                        BackupImportGate.Release();
+                    }
+                }
+            }
+            finally
+            {
+                if (System.IO.File.Exists(tempPath))
+                {
+                    try { System.IO.File.Delete(tempPath); } catch { /* 临时上传文件清理失败不影响恢复 */ }
+                }
+            }
+        }
+
         /// <summary>
         /// 导出配置
         /// </summary>

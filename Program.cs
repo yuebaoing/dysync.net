@@ -175,6 +175,7 @@ namespace dy.net
             services.AddSingleton<ImageUpdateService>();
             services.AddSingleton<ContainerUpdateService>();
             services.AddScoped<ConfigurationBackupService>();
+            services.AddScoped<SqliteBackupService>();
             services.AddScoped<AuthorSuggestionService>();
             services.AddSingleton<AudioExportWorker>();
             services.AddHostedService(provider => provider.GetRequiredService<AudioExportWorker>());
